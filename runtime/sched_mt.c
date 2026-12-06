@@ -35,6 +35,9 @@ static int total_threads = 1;
 static struct { SchedCheck fn; const char* name; void (*desc)(GThread*, char*, int); } check_names[16];
 static int ncheck_names;
 static uint64_t idle_by[18];
+/* ?perf=1: each core's idle time split by what its current thread waits for (check_names index; 16 = none, a sleep) */
+static uint64_t idle_why[MAX_CARRIERS][17];
+static __thread SchedCheck idle_check;
 static uint64_t report_last;
 
 /* the global lock: a plain mutex taken once per host thread, with a depth count (system calls nest through callbacks).
@@ -180,8 +183,36 @@ void uew_threads(void)
                 if (check_names[k].desc && n < (int)sizeof what) check_names[k].desc(t, what + n, (int)sizeof what - n);
             } else snprintf(what, sizeof what, " on check %p a=%llx", (void*)t->check, (unsigned long long)t->block_a);
         } else if (t->wake_at > now) snprintf(what, sizeof what, " for %.0f ms", (t->wake_at - now) / 1e6);
+        else if (t->wait_n && t->block_hs) {   /* a thread inside a wait on a carrier of its own */
+            for (int k = 0; k < ncheck_names; k++)
+                if (!strcmp(check_names[k].name, "wait") && check_names[k].desc) { int n = snprintf(what, sizeof what, " in wait"); check_names[k].desc(t, what + n, (int)sizeof what - n); }
+        }
         host_log("[thr] %u c%d %-24s %s%s, %.1f s, start=%llx ret=%llx", (unsigned)t->tid, t->carrier, t->name, st, what,
                  t->wait_n ? (now - t->wait_since) / 1e9 : 0.0, (unsigned long long)t->start, (unsigned long long)t->wait_ret);
+        if (t->wait_n && t->cpu && host_query_int("thrregs"))   /* ?thrregs=1: callee-saved registers of waiting threads */
+            host_log("[thr]   rbx=%llx rsi=%llx rdi=%llx rbp=%llx r12=%llx r13=%llx r14=%llx r15=%llx", (unsigned long long)t->cpu->r[3],
+                     (unsigned long long)t->cpu->r[6], (unsigned long long)t->cpu->r[7], (unsigned long long)t->cpu->r[5],
+                     (unsigned long long)t->cpu->r[12], (unsigned long long)t->cpu->r[13], (unsigned long long)t->cpu->r[14], (unsigned long long)t->cpu->r[15]);
+        if ((t->wait_n || host_query_int("thrregs") > 1) && t->cpu && host_query_int("thrregs") && t->cpu->r[4] > 0x10000) {   /* likely return addresses on its stack */
+            char buf[1024]; int n = 0; uint64_t sp = t->cpu->r[4];
+            for (int k = 0; k < 1536 && n < (int)sizeof buf - 20; k++) {
+                uint64_t v = LD64(sp + 8 * (uint64_t)k);
+                if (v >= 0x140001000ull && v < 0x7ff00000000ull) continue;
+                if (v >= 0x180000ull && v < 0x10000000ull) n += snprintf(buf + n, sizeof buf - n, " %llx@%x", (unsigned long long)v, k * 8);
+            }
+            host_log("[thr]   stack:%s", buf);
+            double po = host_query_hex("thrpeek");   /* ?thrpeek=<stack offset of a locked object>: its monitor */
+            if (po > 0) {
+                uint64_t obj = LD64(sp + (uint64_t)po), mon = obj > 0x10000 ? LD64(obj + 8) : 0;
+                host_log("[thr]   obj %llx klass %llx monitor %llx", (unsigned long long)obj, obj > 0x10000 ? (unsigned long long)LD64(obj) : 0ull, (unsigned long long)mon);
+                if (mon > 0x10000 && mon < 0x400000000ull)
+                    host_log("[thr]   monitor: %llx %llx %llx %llx %llx %llx", (unsigned long long)LD64(mon), (unsigned long long)LD64(mon + 8),
+                             (unsigned long long)LD64(mon + 16), (unsigned long long)LD64(mon + 24), (unsigned long long)LD64(mon + 32), (unsigned long long)LD64(mon + 40));
+            }
+        }
+        if (t->wait_n && t->cpu && host_query_int("thrregs") && t->cpu->r[3] > 0x10000 && t->cpu->r[3] < 0x200000000ull)
+            host_log("[thr]   [rbx]: %llx %llx %llx %llx %llx", (unsigned long long)LD64(t->cpu->r[3]), (unsigned long long)LD64(t->cpu->r[3] + 8),
+                     (unsigned long long)LD64(t->cpu->r[3] + 16), (unsigned long long)LD64(t->cpu->r[3] + 24), (unsigned long long)LD64(t->cpu->r[3] + 32));
     }
     if (locked) { lock_depth = 0; bl_unlock(); }
 }
@@ -549,6 +580,12 @@ static void sched_idle(uint64_t deadline)
     k->run_since = host_ticks_ns();
     k->idle_ns += k->run_since - now;
     idle_by[17] += k->run_since - now;
+    {
+        int w = 0;
+        while (w < ncheck_names && check_names[w].fn != idle_check) w++;
+        if (!idle_check || w >= ncheck_names) w = 16;
+        idle_why[k->id][w] += k->run_since - now;
+    }
 }
 int sched_block(CPU* c, SchedCheck check, uint64_t deadline)
 {
@@ -560,7 +597,7 @@ int sched_block(CPU* c, SchedCheck check, uint64_t deadline)
         me->block_until = deadline;
         int switched = sched_yield(c);
         me->check = NULL;
-        if (!switched) sched_idle(deadline);
+        if (!switched) { idle_check = check; sched_idle(deadline); idle_check = NULL; }
     }
 }
 int sched_block_ext(CPU* c, SchedCheck check, uint64_t deadline)
@@ -615,6 +652,16 @@ void sched_frame_report(void)
                 perf_idle0[i] = carriers[i].idle_ns;
                 perf_lock[i] = 0;
             }
+            /* what the guest's main thread's core was waiting for */
+            if (main_thread) {
+                int ci = main_thread->carrier;
+                n += snprintf(line + n, sizeof line - n, " c%d waits:", ci);
+                for (int w = 0; w < 17 && n < (int)sizeof line - 40; w++)
+                    if (idle_why[ci][w] > 100000ull * perf_frames)
+                        n += snprintf(line + n, sizeof line - n, " %s %.1f", w < ncheck_names ? check_names[w].name : "sleep/other", idle_why[ci][w] / 1e6 / fr);
+                n += snprintf(line + n, sizeof line - n, ";");
+            }
+            memset(idle_why, 0, sizeof idle_why);
             for (int k = 0; k < 8; k++) {
                 GThread* best = NULL;
                 for (GThread* t = all_threads; t; t = t->all_next)

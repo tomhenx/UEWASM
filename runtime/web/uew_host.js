@@ -383,6 +383,13 @@ addToLibrary({
     HEAPU8.set(d.subarray(0, k), p);
     return k;
 },
+  // ?lan=1: the address of the virtual LAN control block (hle_net.c); the page hands it and the memory to its net Worker
+  uew_lan_slot__proxy: 'sync',
+  uew_lan_slot__sig: 'vp',
+  uew_lan_slot: function (p) {
+    Module.uewLanCtrl = Number(p);
+    try { window.dispatchEvent(new CustomEvent('uewlan', { detail: Number(p) })); } catch (e) { /* no window */ }
+  },
   net_send__proxy: 'sync',
   net_send__deps: ['$UTF8ToString', '$stringToNewUTF8'],
   net_send__sig: 'vipi',

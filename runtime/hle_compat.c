@@ -225,7 +225,7 @@ static uint32_t clip_formats = 0xC100;
 HLE(RegisterClipboardFormatW) { RET(clip_formats++); }
 HLE(RegisterClipboardFormatA) { RET(clip_formats++); }
 HLE(GetClipboardSequenceNumber) { RET(1); }
-HLE(GetRawInputBuffer) { if (A2) ST32(A2, 0); RET(0); }
+/* GetRawInputBuffer: hle_user32.c */
 HLE(AttachThreadInput) { RET(1); }
 HLE(SetClassLongPtrW) { RET(0); }
 HLE(SetClassLongPtrA) { RET(0); }
@@ -907,7 +907,7 @@ HLE(PFXImportCertStore) { hle_set_error(0x80092004); RET(0); }
 
 /* ---- ws2_32 ---- */
 
-HLE(WSARecvFrom) { hle_set_error(10045); RET((uint64_t)-1); }
+/* WSARecvFrom: hle_net.c */
 HLE(WSASendTo) { hle_set_error(10045); RET((uint64_t)-1); }
 HLE(getservbyport) { RET(0); }
 HLE(WSAAsyncGetHostByName) { hle_set_error(10045); RET(0); }

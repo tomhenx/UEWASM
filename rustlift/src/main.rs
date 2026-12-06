@@ -159,8 +159,13 @@ fn main() {
             };
             let mut body = body;
             if let Some(off) = p.m.eh_starts.get(&r) {
-                // a 32-bit function with a try block: a catch's continuation is resumed here (rt_eh_slot32)
-                body.insert(0, format!("    if (setjmp(*rt_eh_slot32(c, (uint32_t)R(4) - {off}, 0x{r:x}ull))) {{ rt_eh_land(c); return; }}"));
+                // a function with a try block: a catch's continuation is resumed here (rt_eh_slot32/64). 64-bit: the
+                // value is the function's end and the slot is keyed by rsp at entry
+                if p.m.bits == 32 {
+                    body.insert(0, format!("    if (setjmp(*rt_eh_slot32(c, (uint32_t)R(4) - {off}, 0x{r:x}ull))) {{ rt_eh_land(c); return; }}"));
+                } else {
+                    body.insert(0, format!("    if (setjmp(*rt_eh_slot64(c, R(4), 0x{r:x}ull, 0x{off:x}ull))) {{ rt_eh_land(c); return; }}"));
+                }
             }
             out.push(format!("void F_{:x}(CPU* __restrict c) {{", r));
             let (mut body, xused) = regs_local(&rx, body, p.m.bits);
@@ -180,8 +185,8 @@ fn main() {
             out.push(String::new());
         }
         let mut text = out.join("\n");
-        if text.contains("rt_sj_slot(") || text.contains("rt_sj_slot32(") || text.contains("rt_eh_slot32(") {
-            text = text.replacen("#include \"funcs.h\"", "#include \"funcs.h\"\n#include <setjmp.h>\njmp_buf* rt_sj_slot(CPU* c, uint64_t jb, uint64_t frame, uint64_t rip);\njmp_buf* rt_sj_slot32(CPU* c, uint64_t jb, uint64_t rip);\njmp_buf* rt_eh_slot32(CPU* c, uint64_t frame, uint64_t fn);\nvoid rt_eh_land(CPU* c);", 1);
+        if text.contains("rt_sj_slot(") || text.contains("rt_sj_slot32(") || text.contains("rt_eh_slot32(") || text.contains("rt_eh_slot64(") {
+            text = text.replacen("#include \"funcs.h\"", "#include \"funcs.h\"\n#include <setjmp.h>\njmp_buf* rt_sj_slot(CPU* c, uint64_t jb, uint64_t frame, uint64_t rip);\njmp_buf* rt_sj_slot32(CPU* c, uint64_t jb, uint64_t rip);\njmp_buf* rt_eh_slot32(CPU* c, uint64_t frame, uint64_t fn);\njmp_buf* rt_eh_slot64(CPU* c, uint64_t sp, uint64_t lo, uint64_t hi);\nvoid rt_eh_land(CPU* c);", 1);
         }
         if text.contains("rt_xfl") {
             text = text.replacen("#include \"funcs.h\"", &format!("#include \"funcs.h\"\n{XFL_DECL}"), 1);

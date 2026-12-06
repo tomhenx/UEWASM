@@ -21,7 +21,7 @@ void hle_set_error(uint32_t e);
 #define STORE_MAGIC 0x5EEDCE57u
 #define CRYPT_E_NOT_FOUND 0x80092004u
 
-static uint64_t root_ctx[CA_ROOT_COUNT];
+static uint64_t root_ctx[CA_ROOT_COUNT], root_der[CA_ROOT_COUNT];
 
 static uint32_t ctx_size(void) { return RT_G32 ? 20 : 40; }
 static void ctx_set(uint64_t c, int i, uint64_t v)
@@ -106,7 +106,12 @@ HLE(CertEnumCertificatesInStore)
         if (next < 0) { hle_set_error(CRYPT_E_NOT_FOUND); RET(0); return; }
     }
     if (next >= CA_ROOT_COUNT) { hle_set_error(CRYPT_E_NOT_FOUND); RET(0); return; }
-    if (!root_ctx[next]) root_ctx[next] = new_ctx(ca_roots[next].der, ca_roots[next].size, store);
+    if (!root_ctx[next]) { root_ctx[next] = new_ctx(ca_roots[next].der, ca_roots[next].size, store); root_der[next] = LDP(root_ctx[next] + (RT_G32 ? 4 : 8)); }
+    /* callers may move pbCertEncoded: libwebsockets (EOS SDK) runs d2i_X509(NULL, &ctx->pbCertEncoded, ...), which
+       advances it past the certificate. Windows gives every opened store fresh contexts; these are shared, so put the
+       pointer and length back each time, or the next store opened gets empty certificates and TLS checks fail */
+    ctx_set(root_ctx[next], 1, root_der[next]);
+    ctx_set(root_ctx[next], 2, ca_roots[next].size);
     RET(root_ctx[next]);
 }
 

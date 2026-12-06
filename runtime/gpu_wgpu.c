@@ -83,6 +83,221 @@ int uewg_readback_done(int n);
 int uewg_pipe_ready(int id);
 int uewg_readback_latest(int kind, int id, int mip, int layer, int w, int h, int d, void* dst, int pitch, int slice, int rowbytes, int rows);
 void uewg_readback_finish(int n);
+void uewg_submit(int ring_used);
+void uewg_ring_used_at(uint32_t* p);
+int uewg_timestamp(void);
+int uewg_timestamp_get(int ticket, double* ms);
+void uewg_ring_reset(void);
+void uewg_texture_copy_ring(int ring_off, int id, int mip, int x, int y, int z, int w, int h, int d, int bpr, int rows);
+void uewg_expand_typed(int src, int dst, int first, int n, int fmt, int bpe);
+void uewg_buffer_copy(int src, int src_off, int dst, int dst_off, int size);
+void uewg_flush(int ring_used);
+void uewg_exec(const void* q, int nbytes);
+
+/* ---- command queue (page flag gq=1) ----
+   With real threads every uewg_* call is a blocking round trip to the page's thread, and a busy frame makes thousands
+   (Gang Beasts: ~2400 draws a frame, about 0.3 ms each). Calls that return nothing are recorded here instead and
+   replayed on the page's thread by one uewg_exec; any call that returns something, submits or presents empties the
+   queue first, so the browser sees the same calls in the same order. Records: [op, words, args...]; pointed-to data
+   is copied in. Without the flag every call goes straight through as before. */
+#include <pthread.h>
+#define UQ_IDS (1 << 20)
+static int uq_on = -1;
+static int32_t* uq_buf;
+static uint8_t* uq_ready;               /* pipelines the browser has said are compiled (cleared when an id is freed) */
+static uint32_t uq_len, uq_cap;         /* words */
+static pthread_mutex_t uq_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t st_uq_exec, st_uq_cmds;
+static int uq_enabled(void)
+{
+    if (uq_on < 0) {
+        int on = host_query_flag("gq");
+        if (on) {
+            uq_cap = 1u << 21;
+            uq_buf = (int32_t*)malloc((size_t)uq_cap * 4);
+            uq_ready = (uint8_t*)calloc(UQ_IDS, 1);
+            if (!uq_buf || !uq_ready) on = 0;
+        }
+        uq_on = on;
+    }
+    return uq_on;
+}
+static void uq_flush_locked(void)
+{
+    if (!uq_len) return;
+    uewg_exec(uq_buf, (int)(uq_len * 4));
+    uq_len = 0;
+    st_uq_exec++;
+}
+static void uq_flush(void)
+{
+    if (uq_on <= 0) return;
+    pthread_mutex_lock(&uq_mu);
+    uq_flush_locked();
+    pthread_mutex_unlock(&uq_mu);
+}
+/* room for nw argument words, locked until uq_end(); NULL (not locked): too big for the queue, call directly */
+static int32_t* uq_begin(int op, uint32_t nw)
+{
+    if (nw + 2 > uq_cap) return NULL;
+    pthread_mutex_lock(&uq_mu);
+    if (uq_len + nw + 2 > uq_cap) uq_flush_locked();
+    int32_t* r = uq_buf + uq_len;
+    r[0] = op;
+    r[1] = (int32_t)(nw + 2);
+    uq_len += nw + 2;
+    st_uq_cmds++;
+    return r + 2;
+}
+static void uq_end(void) { pthread_mutex_unlock(&uq_mu); }
+#define UQ_ARGS(op, ...) do { const int32_t a_[] = { __VA_ARGS__ }; int32_t* r_ = uq_begin(op, sizeof a_ / 4); memcpy(r_, a_, sizeof a_); uq_end(); } while (0)
+
+/* draw / geometry-shader draw / dispatch packets */
+static void q_uewg_pk(int op, const int32_t* pk, int n)
+{
+    if (uq_enabled()) {
+        int32_t* r = uq_begin(op, (uint32_t)n);
+        if (r) { memcpy(r, pk, (size_t)n * 4); uq_end(); return; }
+        uq_flush();
+    }
+    if (op == 1) uewg_draw(pk); else if (op == 2) uewg_gs(pk); else uewg_dispatch(pk);
+}
+static void q_uewg_buffer_write(int id, int offset, const void* p, int size)
+{
+    if (uq_enabled() && size >= 0) {
+        int32_t* r = uq_begin(6, 3 + ((uint32_t)size + 3) / 4);
+        if (r) { r[0] = id; r[1] = offset; r[2] = size; memcpy(r + 3, p, (size_t)size); uq_end(); return; }
+        uq_flush();
+    }
+    uewg_buffer_write(id, offset, p, size);
+}
+static void q_uewg_texture_write(int id, int mip, int x, int y, int z, int w, int h, int d, const void* p, int bpr, int rows, int size)
+{
+    if (uq_enabled() && bpr >= 0 && rows >= 0 && d >= 0) {
+        uint64_t nb = (uint64_t)bpr * (uint64_t)rows * (uint64_t)d;
+        if ((uint64_t)size > nb) nb = (uint64_t)size;
+        int32_t* r = nb < (1u << 26) ? uq_begin(7, 11 + (uint32_t)((nb + 3) / 4)) : NULL;
+        if (r) {
+            r[0] = id; r[1] = mip; r[2] = x; r[3] = y; r[4] = z; r[5] = w; r[6] = h; r[7] = d; r[8] = bpr; r[9] = rows; r[10] = size;
+            memcpy(r + 11, p, (size_t)nb);
+            uq_end();
+            return;
+        }
+        uq_flush();
+    }
+    uewg_texture_write(id, mip, x, y, z, w, h, d, p, bpr, rows, size);
+}
+static void q_uewg_json(int op, const char* json, int ring_used)
+{
+    if (uq_enabled()) {
+        size_t l = strlen(json) + 1;
+        int32_t* r = uq_begin(op, 1 + (uint32_t)((l + 3) / 4));
+        if (r) { r[0] = ring_used; memcpy(r + 1, json, l); uq_end(); return; }
+        uq_flush();
+    }
+    if (op == 4) uewg_begin_pass(json); else uewg_clear(json, ring_used);
+}
+static void q_uewg_begin_pass(const char* json) { q_uewg_json(4, json, 0); }
+static void q_uewg_clear(const char* json, int ring_used) { q_uewg_json(5, json, ring_used); }
+static void q_uewg_buffer_copy_ring(int ro, int dst, int doff, int size, int ru)
+{ if (uq_enabled()) UQ_ARGS(8, ro, dst, doff, size, ru); else uewg_buffer_copy_ring(ro, dst, doff, size, ru); }
+static void q_uewg_texture_copy_ring(int ro, int id, int mip, int x, int y, int z, int w, int h, int d, int bpr, int rows)
+{ if (uq_enabled()) UQ_ARGS(9, ro, id, mip, x, y, z, w, h, d, bpr, rows); else uewg_texture_copy_ring(ro, id, mip, x, y, z, w, h, d, bpr, rows); }
+static void q_uewg_release(int id)
+{
+    if (!uq_enabled()) { uewg_release(id); return; }
+    if (id > 0 && id < UQ_IDS) uq_ready[id] = 0;
+    UQ_ARGS(10, id);
+}
+static void q_uewg_retire(int id)
+{
+    if (!uq_enabled()) { uewg_retire(id); return; }
+    if (id > 0 && id < UQ_IDS) uq_ready[id] = 0;
+    UQ_ARGS(11, id);
+}
+static void q_uewg_copy_texture(int src, int smip, int slayer, int sx, int sy, int sz, int dst, int dmip, int dlayer, int dx, int dy, int dz, int w, int h, int d)
+{
+    if (uq_enabled()) UQ_ARGS(12, src, smip, slayer, sx, sy, sz, dst, dmip, dlayer, dx, dy, dz, w, h, d);
+    else uewg_copy_texture(src, smip, slayer, sx, sy, sz, dst, dmip, dlayer, dx, dy, dz, w, h, d);
+}
+static void q_uewg_copy_buffer(int src, int soff, int dst, int doff, int size)
+{ if (uq_enabled()) UQ_ARGS(13, src, soff, dst, doff, size); else uewg_copy_buffer(src, soff, dst, doff, size); }
+static void q_uewg_buffer_copy(int src, int soff, int dst, int doff, int size)
+{ if (uq_enabled()) UQ_ARGS(14, src, soff, dst, doff, size); else uewg_buffer_copy(src, soff, dst, doff, size); }
+static void q_uewg_clear_buffer(int id, int off, int size)
+{ if (uq_enabled()) UQ_ARGS(15, id, off, size); else uewg_clear_buffer(id, off, size); }
+static void q_uewg_gen_mips(int tex)
+{ if (uq_enabled()) UQ_ARGS(16, tex); else uewg_gen_mips(tex); }
+static void q_uewg_expand_typed(int src, int dst, int first, int n, int fmt, int bpe)
+{ if (uq_enabled()) UQ_ARGS(17, src, dst, first, n, fmt, bpe); else uewg_expand_typed(src, dst, first, n, fmt, bpe); }
+/* compile state only changes one way, so a pipeline seen ready is not asked about again */
+static int q_uewg_pipe_ready(int id)
+{
+    if (uq_on > 0 && id > 0 && id < UQ_IDS) {
+        if (uq_ready[id]) return 1;
+        int r = uewg_pipe_ready(id);
+        if (r) uq_ready[id] = 1;
+        return r;
+    }
+    return uewg_pipe_ready(id);
+}
+/* everything else: empty the queue, then the call itself */
+#define UQ_SYNC(T, name, params, args) static T q_##name params { uq_flush(); return name args; }
+UQ_SYNC(int, uewg_buffer_create, (int size, int usage), (size, usage))
+UQ_SYNC(int, uewg_texture_create, (const char* j), (j))
+UQ_SYNC(int, uewg_view_create, (const char* j), (j))
+UQ_SYNC(int, uewg_sampler_create, (const char* j), (j))
+UQ_SYNC(int, uewg_shader_create, (const char* j), (j))
+UQ_SYNC(int, uewg_layout_create, (const char* j), (j))
+UQ_SYNC(int, uewg_render_pipeline_create, (const char* j), (j))
+UQ_SYNC(int, uewg_compute_pipeline_create, (int l, int cs), (l, cs))
+UQ_SYNC(int, uewg_bindgroup_create, (int l, int g, const char* j), (l, g, j))
+UQ_SYNC(int, uewg_bindgroup_bin, (int l, int g, const void* e, int n), (l, g, e, n))
+UQ_SYNC(int, uewg_readback_start, (int kind, int id, int mip, int layer, int w, int h, int d, void* dst, int pitch, int slice, int rowbytes, int rows), (kind, id, mip, layer, w, h, d, dst, pitch, slice, rowbytes, rows))
+UQ_SYNC(int, uewg_readback_latest, (int kind, int id, int mip, int layer, int w, int h, int d, void* dst, int pitch, int slice, int rowbytes, int rows), (kind, id, mip, layer, w, h, d, dst, pitch, slice, rowbytes, rows))
+UQ_SYNC(void, uewg_readback_finish, (int n), (n))
+UQ_SYNC(void, uewg_present, (int view, int ru), (view, ru))
+UQ_SYNC(void, uewg_submit, (int ru), (ru))
+UQ_SYNC(void, uewg_flush, (int ru), (ru))
+UQ_SYNC(void, uewg_ring_reset, (void), ())
+UQ_SYNC(int, uewg_timestamp, (void), ())
+#define uewg_buffer_create q_uewg_buffer_create
+#define uewg_texture_create q_uewg_texture_create
+#define uewg_view_create q_uewg_view_create
+#define uewg_sampler_create q_uewg_sampler_create
+#define uewg_shader_create q_uewg_shader_create
+#define uewg_layout_create q_uewg_layout_create
+#define uewg_render_pipeline_create q_uewg_render_pipeline_create
+#define uewg_compute_pipeline_create q_uewg_compute_pipeline_create
+#define uewg_bindgroup_create q_uewg_bindgroup_create
+#define uewg_bindgroup_bin q_uewg_bindgroup_bin
+#define uewg_readback_start q_uewg_readback_start
+#define uewg_readback_latest q_uewg_readback_latest
+#define uewg_readback_finish q_uewg_readback_finish
+#define uewg_present q_uewg_present
+#define uewg_submit q_uewg_submit
+#define uewg_flush q_uewg_flush
+#define uewg_ring_reset q_uewg_ring_reset
+#define uewg_timestamp q_uewg_timestamp
+#define uewg_pipe_ready q_uewg_pipe_ready
+#define uewg_buffer_write q_uewg_buffer_write
+#define uewg_texture_write q_uewg_texture_write
+#define uewg_begin_pass q_uewg_begin_pass
+#define uewg_clear q_uewg_clear
+#define uewg_buffer_copy_ring q_uewg_buffer_copy_ring
+#define uewg_texture_copy_ring q_uewg_texture_copy_ring
+#define uewg_release q_uewg_release
+#define uewg_retire q_uewg_retire
+#define uewg_copy_texture q_uewg_copy_texture
+#define uewg_copy_buffer q_uewg_copy_buffer
+#define uewg_buffer_copy q_uewg_buffer_copy
+#define uewg_clear_buffer q_uewg_clear_buffer
+#define uewg_gen_mips q_uewg_gen_mips
+#define uewg_expand_typed q_uewg_expand_typed
+/* the three packet sites name their word count n */
+#define uewg_draw(pk) q_uewg_pk(1, pk, n)
+#define uewg_gs(pk) q_uewg_pk(2, pk, n)
+#define uewg_dispatch(pk) q_uewg_pk(3, pk, n)
 #include "sched.h"
 static int rb_done(GThread* t) { return uewg_readback_done((int)t->block_a); }
 INIT_FN(rb_names) { sched_name_check(rb_done, "GPU readback", NULL); }
@@ -104,7 +319,6 @@ static void uewg_readback(int kind, int id, int mip, int layer, int w, int h, in
     sched_block_ext(sched_current_cpu(), rb_done, ~0ull);
     uewg_readback_finish(n);
 }
-void uewg_flush(int ring_used);
 
 /* ---- text building ---- */
 
@@ -378,14 +592,7 @@ static uint64_t fnv(const void* p, size_t n, uint64_t h)
     return h ^ (h >> 32);
 }
 
-void uewg_submit(int ring_used);
-void uewg_ring_used_at(uint32_t* p);
-int uewg_timestamp(void);
-int uewg_timestamp_get(int ticket, double* ms);
-void uewg_ring_reset(void);
-void uewg_texture_copy_ring(int ring_off, int id, int mip, int x, int y, int z, int w, int h, int d, int bpr, int rows);
-void uewg_expand_typed(int src, int dst, int first, int n, int fmt, int bpe);
-void uewg_buffer_copy(int src, int src_off, int dst, int dst_off, int size);
+/* (declared at the top, with the command queue) */
 /* uploads what is new in the ring and submits the pending work */
 static void ring_submit(void)
 {
@@ -2960,7 +3167,7 @@ static void present(GpuRes* bb, uint32_t w, uint32_t h)
     }
     uewg_present(view, (int)ring_used);
     g_submits++;
-    if (dbg_flag("ringreset", &ring_reset)) { ring_used = 0; ring_gen++; uewg_ring_reset(); }
+    if (dbg_flag("ringreset", &ring_reset)) { uq_flush(); ring_used = 0; ring_gen++; uewg_ring_reset(); }
     for (int i = 0; i < ntemp; i++) uewg_release(temp_bg[i]);
     ntemp = 0;
     if (bg_full) { bg_clear(); bg_full = 0; ndead = 0; dead_over = 0; }

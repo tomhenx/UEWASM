@@ -261,6 +261,7 @@ static void port_post(uint64_t port, uint32_t bytes, uint64_t key, uint64_t ov)
     }
     q->q[(q->head + q->n++) % q->cap] = (Packet){ bytes, key, ov };
 }
+void hle_port_post(uint64_t port, uint32_t bytes, uint64_t key, uint64_t ov) { port_post(port, bytes, key, ov); }
 static void ov_done(uint64_t ov, size_t n)
 {
     if (!ov) return;
@@ -426,10 +427,12 @@ HLE(GetFileInformationByHandleEx)
         ST64(A3, st.mtime); ST64(A3 + 8, st.mtime); ST64(A3 + 16, st.mtime); ST64(A3 + 24, st.mtime);
         ST32(A3 + 32, st.is_dir ? 0x10 : 0x80);
         RET(1);
+        return;
     } else if (cls == 1) {
         memset(G2H(A3), 0, 24);
         ST64(A3, st.size); ST64(A3 + 8, st.size); ST32(A3 + 16, 1); ST8(A3 + 21, st.is_dir);
         RET(1);
+        return;
     }
     set_error(50);
     RET(0);
@@ -446,7 +449,8 @@ HLE(CloseHandle)
     RET(1);
 }
 
-HLE(DuplicateHandle) { if (A4) ST64(A4, A2); RET(1); }
+uint64_t sync_dup_thread(uint64_t h);
+HLE(DuplicateHandle) { uint64_t t = sync_dup_thread(A2); if (A4) ST64(A4, t ? t : A2); RET(1); }
 
 static uint32_t missing_error(const char* host)
 {
@@ -684,7 +688,9 @@ HLE(CreateIoCompletionPort)
     } else if (!hget(port) || hget(port)->kind != H_PORT) { set_error(6); RET(0); return; }
     if (file != (uint64_t)-1) {
         Handle* x = hget(file);
+        int hle_net_set_port(uint64_t s, uint64_t port, uint64_t key);
         if (x && x->kind == H_FILE) { x->port = port; x->key = A3; }
+        else if (!x) hle_net_set_port(file, port, A3);
     }
     RET(port);
 }
@@ -698,6 +704,9 @@ static int port_wait(CPU* c, uint64_t port, uint32_t ms, Port** out)
         Port* q = p->obj;
         if (q->n) { *out = q; return 1; }
         if (ms != 0xFFFFFFFF && host_ticks_ns() - t0 >= (uint64_t)ms * 1000000ull) { set_error(258); return 0; }
+        void hle_net_pump(void);
+        hle_net_pump();
+        if (q->n) continue;
         sched_sleep(c, 1);
     }
 }

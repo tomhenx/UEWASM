@@ -259,6 +259,11 @@ impl<'a> Func<'a> {
     pub fn lift(&mut self) -> u32 {
         self.out.clear();
         let order: Vec<u64> = self.labels.iter().copied().collect();
+        // blocks go out in address order; an entry with blocks below it (a catch continuation that jumps back into
+        // its function) must not fall into the lowest one
+        if std::env::var_os("UEW_LIFT2").is_some() && order.first().map_or(false, |&f| f != self.root) && self.labels.contains(&self.root) {
+            self.out.push(format!("goto L_{:x};", self.root));
+        }
         let mut bad = 0;
         for lab in order {
             self.out.push(format!("L_{:x}:", lab));

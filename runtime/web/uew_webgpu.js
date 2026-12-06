@@ -1302,6 +1302,43 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     HEAPF64[out / 8] = v;
     return 1;
   },
+  // the C side's command queue (gq=1): records [op, words, args...] of calls that return nothing, replayed in order.
+  // Pointer arguments point into the record itself, where the C side copied the data.
+  uewg_exec__sig: 'vpi',
+  uewg_exec__deps: ['uewg_draw', 'uewg_gs', 'uewg_dispatch', 'uewg_begin_pass', 'uewg_clear', 'uewg_buffer_write', 'uewg_texture_write',
+    'uewg_buffer_copy_ring', 'uewg_texture_copy_ring', 'uewg_release', 'uewg_retire', 'uewg_copy_texture', 'uewg_copy_buffer',
+    'uewg_buffer_copy', 'uewg_clear_buffer', 'uewg_gen_mips', 'uewg_expand_typed'],
+  uewg_exec: function (q, nbytes) {
+    let i = q / 4;
+    const end = i + nbytes / 4;
+    const g = Module.uewg;
+    g.stat.exec = (g.stat.exec || 0) + 1;
+    while (i < end) {
+      const I = HEAP32, op = I[i], len = I[i + 1], a = i + 2, p = a * 4;
+      if (len < 2) { console.log(`[webgpu] command queue broken at op ${op}`); return; }
+      switch (op) {
+        case 1: _uewg_draw(p); break;
+        case 2: _uewg_gs(p); break;
+        case 3: _uewg_dispatch(p); break;
+        case 4: _uewg_begin_pass(p + 4); break;
+        case 5: _uewg_clear(p + 4, I[a]); break;
+        case 6: _uewg_buffer_write(I[a], I[a + 1], p + 12, I[a + 2]); break;
+        case 7: _uewg_texture_write(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4], I[a + 5], I[a + 6], I[a + 7], p + 44, I[a + 8], I[a + 9], I[a + 10]); break;
+        case 8: _uewg_buffer_copy_ring(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4]); break;
+        case 9: _uewg_texture_copy_ring(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4], I[a + 5], I[a + 6], I[a + 7], I[a + 8], I[a + 9], I[a + 10]); break;
+        case 10: _uewg_release(I[a]); break;
+        case 11: _uewg_retire(I[a]); break;
+        case 12: _uewg_copy_texture(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4], I[a + 5], I[a + 6], I[a + 7], I[a + 8], I[a + 9], I[a + 10], I[a + 11], I[a + 12], I[a + 13], I[a + 14]); break;
+        case 13: _uewg_copy_buffer(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4]); break;
+        case 14: _uewg_buffer_copy(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4]); break;
+        case 15: _uewg_clear_buffer(I[a], I[a + 1], I[a + 2]); break;
+        case 16: _uewg_gen_mips(I[a]); break;
+        case 17: _uewg_expand_typed(I[a], I[a + 1], I[a + 2], I[a + 3], I[a + 4], I[a + 5]); break;
+        default: console.log(`[webgpu] command queue: unknown op ${op}`); return;
+      }
+      i += len;
+    }
+  },
 };
 // with real threads the device lives on the page's thread: a call from another core runs there (async ones excepted)
 for (const k of Object.keys(UEWG))

@@ -28,6 +28,8 @@ typedef struct GThread {
     struct GThread* all_next;                /* real-thread builds: every thread, for lookups by id */
     int lockd;                               /* real-thread builds: its depth in the global lock while switched out */
     void* eh;                                /* 32-bit games: frames that can catch C++ exceptions (rt.c) */
+    int in_hle;                              /* real-thread builds: >0 inside a system call (its registers are in cpu, so
+                                                SuspendThread + GetThreadContext can read them: Boehm GC in IL2CPP) */
 } GThread;
 typedef int (*SchedCheck)(GThread* t);
 /* runs other threads until check(current) holds (1) or the deadline passes (0) */
@@ -94,3 +96,5 @@ int sched_run_main(int (*fn)(void*), void* arg);
 /* a thread the game named (SetThreadDescription, or the name UE stores before starting it) */
 void sched_named(GThread* t);
 void sched_create_hint(GThread* t, CPU* creator);
+/* real-thread builds: back to guest code with in_hle = depth; a thread SuspendThread asked to stop parks here first */
+void rt_guest_resume(CPU* c, GThread* me, int depth);

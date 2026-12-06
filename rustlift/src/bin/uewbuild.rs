@@ -198,6 +198,18 @@ fn run_jobs(mut jobs: Vec<Job>, what: &str, env: &HashMap<String, String>, worke
             println!("@@progress {} {} {}", what.replace(' ', "_"), done as u64, total as u64);
             let text = fs::read_to_string(&log).unwrap_or_default();
             let _ = fs::remove_file(&log);
+            if !status.success() && j.cmd.iter().any(|a| a == "-O2" || a == "-O3") {
+                // huge lifted functions (IL2CPP) can crash clang's optimiser: retry this file once at -O1
+                let mut j = j;
+                for a in j.cmd.iter_mut() {
+                    if a == "-O2" || a == "-O3" {
+                        *a = "-O1".into();
+                    }
+                }
+                println!("{what}: {} failed at -O2, retrying at -O1", j.name);
+                pending.push_front(j);
+                continue;
+            }
             if !status.success() {
                 for (mut c, _, l, _) in running.drain(..) {
                     let _ = c.kill();

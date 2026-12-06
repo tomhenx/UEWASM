@@ -27,6 +27,31 @@ static int screen_dim(int i) { int w, h; host_canvas_size(&w, &h); return i ? h 
 static int quit_posted;
 static uint64_t raw_pending_dx, raw_pending_dy;
 static int raw_x, raw_y, raw_buttons;
+/* raw input (WM_INPUT): one record per event, handed out by GetRawInputData (the message's lParam is the record's
+   sequence number) or drained by GetRawInputBuffer (Unity's input system reads the keyboard only this way) */
+typedef struct { uint32_t seq; uint8_t kb; uint16_t make, kflags, vk; uint32_t msg; int32_t dx, dy; uint16_t bflags; int16_t bdata; } RawEv;
+#define RAWQ 512
+static RawEv rawq[RAWQ];
+static uint32_t rawq_w = 1, rawq_r = 1;   /* next sequence to write / first not drained by GetRawInputBuffer */
+static int raw_wanted(int usage);
+static uint32_t raw_push(RawEv e)
+{
+    uint32_t q = __atomic_fetch_add(&rawq_w, 1, __ATOMIC_ACQ_REL);
+    e.seq = q;
+    rawq[q % RAWQ] = e;
+    return q;
+}
+static uint32_t raw_fill(uint64_t d, const RawEv* e)
+{
+    uint32_t n = e->kb ? 40 : 48;
+    memset(G2H(d), 0, n);
+    ST32(d, e->kb ? 1 : 0);
+    ST32(d + 4, n);
+    ST64(d + 8, e->kb ? 0x60002 : 0x60001);
+    if (e->kb) { ST16(d + 24, e->make); ST16(d + 26, e->kflags); ST16(d + 30, e->vk); ST32(d + 32, e->msg); }
+    else { ST16(d + 28, e->bflags); ST16(d + 30, (uint16_t)e->bdata); ST32(d + 36, (uint32_t)e->dx); ST32(d + 40, (uint32_t)e->dy); }
+    return n;
+}
 /* DirectInput reads key states and its own mouse motion (relative, consumed per read) */
 static int di_dx, di_dy, di_dz;
 int user32_key(int vk) { return keys[vk & 255] & 0x80; }
@@ -110,13 +135,20 @@ void user32_event(int type, int a, int b, int d1, int d2)
     if (!h) return;
     switch (type) {
     case HOST_EV_KEY_DOWN: IL("key %02x down -> window %llx (thread %u), %d queued", a & 255, (unsigned long long)h, wnd_exact(h) ? wnd_exact(h)->tid : 0, qn);
-                           keys[a & 255] = 0x80; post(h, a == 0x12 ? 0x104 : 0x100, (uint64_t)a, 1 | key_lparam(a)); break;
-    case HOST_EV_KEY_UP: keys[a & 255] = 0; post(h, a == 0x12 ? 0x105 : 0x101, (uint64_t)a, 0xC0000001ull | key_lparam(a)); break;
+                           keys[a & 255] = 0x80; post(h, a == 0x12 ? 0x104 : 0x100, (uint64_t)a, 1 | key_lparam(a));
+                           if (raw_wanted(6)) { uint64_t l = key_lparam(a); RawEv e = { 0, 1, (uint16_t)(l >> 16 & 255), (uint16_t)(l >> 24 & 1 ? 2 : 0), (uint16_t)(a & 255), a == 0x12 ? 0x104u : 0x100u };
+                                                post(h, WM_INPUT, 0, raw_push(e)); }
+                           break;
+    case HOST_EV_KEY_UP: keys[a & 255] = 0; post(h, a == 0x12 ? 0x105 : 0x101, (uint64_t)a, 0xC0000001ull | key_lparam(a));
+                         if (raw_wanted(6)) { uint64_t l = key_lparam(a); RawEv e = { 0, 1, (uint16_t)(l >> 16 & 255), (uint16_t)(1 | (l >> 24 & 1 ? 2 : 0)), (uint16_t)(a & 255), a == 0x12 ? 0x105u : 0x101u };
+                                              post(h, WM_INPUT, 0, raw_push(e)); }
+                         break;
     case HOST_EV_CHAR: post(h, WM_CHAR, (uint64_t)a, 1); break;
     case HOST_EV_MOUSE_MOVE:
         mouse_x = a; mouse_y = b;
         post(h, 0x200, (uint64_t)raw_buttons, (uint64_t)(uint16_t)a | ((uint64_t)(uint16_t)b << 16));
-        if (d1 || d2) { raw_x += d1; raw_y += d2; di_dx += d1; di_dy += d2; post(h, WM_INPUT, 0, 0x1); }
+        if (d1 || d2) { raw_x += d1; raw_y += d2; di_dx += d1; di_dy += d2;
+                        if (raw_wanted(2)) { RawEv e = { 0 }; e.dx = d1; e.dy = d2; post(h, WM_INPUT, 0, raw_push(e)); } }
         break;
     case HOST_EV_MOUSE_BUTTON: {
         static const uint32_t down[] = { 0x201, 0x204, 0x207, 0x20B, 0x20B }, up[] = { 0x202, 0x205, 0x208, 0x20C, 0x20C };
@@ -126,9 +158,11 @@ void user32_event(int type, int a, int b, int d1, int d2)
         raw_buttons = b ? raw_buttons | (1 << btn) : raw_buttons & ~(1 << btn);
         uint64_t wp = btn >= 3 ? ((uint64_t)(btn - 2) << 16) : 0;
         post(h, b ? down[btn] : up[btn], wp, (uint64_t)(uint16_t)mouse_x | ((uint64_t)(uint16_t)mouse_y << 16));
+        if (raw_wanted(2)) { RawEv e = { 0 }; e.bflags = (uint16_t)(1u << (2 * btn + (b ? 0 : 1))); post(h, WM_INPUT, 0, raw_push(e)); }
         break;
     }
-    case HOST_EV_WHEEL: di_dz += a * 120; post(h, 0x20A, (uint64_t)(uint16_t)(int16_t)(a * 120) << 16, (uint64_t)(uint16_t)mouse_x | ((uint64_t)(uint16_t)mouse_y << 16)); break;
+    case HOST_EV_WHEEL: if (raw_wanted(2)) { RawEv e = { 0 }; e.bflags = 0x400; e.bdata = (int16_t)(a * 120); post(h, WM_INPUT, 0, raw_push(e)); }
+                        di_dz += a * 120; post(h, 0x20A, (uint64_t)(uint16_t)(int16_t)(a * 120) << 16, (uint64_t)(uint16_t)mouse_x | ((uint64_t)(uint16_t)mouse_y << 16)); break;
     case HOST_EV_RESIZE: {
         Wnd* w = wnd(h);
         w->w = a; w->h = b;
@@ -292,8 +326,10 @@ static void write_msg(uint64_t p, Msg* m)
     ST32(p + 4 * GP + 8, (uint32_t)mouse_y);
 }
 
+void hle_lan_tick(CPU* c);
 HLE(PeekMessageW)
 {
+    hle_lan_tick(c);
     if (quit_posted == 1) {
         Msg q = { main_hwnd(), 0, 0, 0x12, 0 };
         write_msg(A1, &q);
@@ -603,22 +639,77 @@ HLE(GetRegisteredRawInputDevices)
     }
     RET((uint64_t)nrawdevs);
 }
+static int raw_wanted(int usage)
+{
+    for (int i = 0; i < nrawdevs; i++) if (rawdevs[i].page == 1 && rawdevs[i].usage == usage) return 1;
+    return 0;
+}
+/* GetRawInputData(handle, command, data, size, header size): the record the WM_INPUT carried; RID_HEADER (0x10000005)
+   only its 24-byte header */
 HLE(GetRawInputData)
 {
     uint64_t data = A3, size_p = A4;
-    if (!data) { ST32(size_p, 48); RET(0); return; }
-    memset(G2H(data), 0, 48);
-    ST32(data, 0);
-    ST32(data + 4, 48);
-    ST64(data + 8, 0x60001);
-    ST32(data + 36, (uint32_t)raw_x);
-    ST32(data + 40, (uint32_t)raw_y);
-    raw_x = raw_y = 0;
-    RET(48);
+    uint32_t q = (uint32_t)A1;
+    const RawEv* e = &rawq[q % RAWQ];
+    RawEv none = { 0 };
+    if (e->seq != q) e = &none;
+    uint32_t n = (uint32_t)A2 == 0x10000005u ? 24 : e->kb ? 40 : 48;
+    if (!data) { ST32(size_p, n); RET(0); return; }
+    if (LD32(size_p) < n) { hle_set_error(122); RET((uint64_t)(int64_t)-1); return; }
+    if (n == 24) { ST32(data, e->kb ? 1 : 0); ST32(data + 4, e->kb ? 40 : 48); ST64(data + 8, e->kb ? 0x60002 : 0x60001); ST64(data + 16, 0); RET(24); return; }
+    RET(raw_fill(data, e));
 }
-HLE(GetRawInputDeviceList) { if (!A1) { ST32(A2, 1); RET(0); return; } ST64(A1, 0x60001); ST32(A1 + 8, 0); RET(1); }
-HLE(GetRawInputDeviceInfoA) { if (A3) ST32(A4, 0); RET(0); }
-HLE(GetRawInputDeviceInfoW) { if (A3) ST32(A4, 0); RET(0); }
+/* GetRawInputBuffer(data, size, header size): the records not read yet, each padded to 8 bytes; with no buffer the
+   size one record needs */
+HLE(GetRawInputBuffer)
+{
+    uint64_t data = A1, size_p = A2;
+    uint32_t w = __atomic_load_n(&rawq_w, __ATOMIC_ACQUIRE);
+    if (w - rawq_r > RAWQ) rawq_r = w - RAWQ;
+    if (!data) { ST32(size_p, rawq_r != w && rawq[rawq_r % RAWQ].kb ? 40 : 48); RET(0); return; }
+    uint32_t cap = LD32(size_p), used = 0, n = 0;
+    while (rawq_r != w) {
+        const RawEv* e = &rawq[rawq_r % RAWQ];
+        uint32_t sz = e->kb ? 40 : 48;
+        if (used + sz > cap) break;
+        if (e->seq == rawq_r) { raw_fill(data + used, e); used += sz; n++; }
+        rawq_r++;
+    }
+    if (!n && rawq_r != w) { ST32(size_p, 48); hle_set_error(122); RET((uint64_t)(int64_t)-1); return; }
+    RET(n);
+}
+HLE(GetRawInputDeviceList) { if (!A1 || LD32(A2) < 2) { ST32(A2, 2); if (A1) { hle_set_error(122); RET((uint64_t)(int64_t)-1); return; } RET(0); return; } ST64(A1, 0x60001); ST32(A1 + 8, 0); ST64(A1 + 16, 0x60002); ST32(A1 + 24, 1); RET(2); }
+/* GetRawInputDeviceInfo(device, command, data, size): RIDI_DEVICENAME (0x20000007, characters) and RIDI_DEVICEINFO
+   (0x2000000b, RID_DEVICE_INFO bytes) for the two devices of GetRawInputDeviceList: 0x60001 mouse, 0x60002 keyboard */
+static void raw_devinfo(CPU* c, int wide)
+{
+    int kb = A1 == 0x60002;
+    uint32_t cmd = (uint32_t)A2;
+    uint64_t data = A3, size_p = A4;
+    if (cmd == 0x20000007u) {
+        const char* name = kb ? "\\\\?\\HID#VID_0000&PID_0002#uewasm#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
+                              : "\\\\?\\HID#VID_0000&PID_0001#uewasm#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+        uint32_t n = (uint32_t)strlen(name) + 1;
+        if (!data || LD32(size_p) < n) { ST32(size_p, n); if (data) { hle_set_error(122); RET((uint64_t)(int64_t)-1); return; } RET(0); return; }
+        for (uint32_t i = 0; i < n; i++) { if (wide) ST16(data + 2ull * i, (uint8_t)name[i]); else ST8(data + i, (uint8_t)name[i]); }
+        RET(n - 1);
+        return;
+    }
+    if (cmd == 0x2000000bu) {
+        if (!data || LD32(size_p) < 32) { ST32(size_p, 32); if (data) { hle_set_error(122); RET((uint64_t)(int64_t)-1); return; } RET(0); return; }
+        memset(G2H(data), 0, 32);
+        ST32(data, 32);
+        ST32(data + 4, kb ? 1 : 0);
+        if (kb) { ST32(data + 8, 0x51); ST32(data + 12, 0); ST32(data + 16, 1); ST32(data + 20, 12); ST32(data + 24, 3); ST32(data + 28, 101); }
+        else { ST32(data + 8, 1); ST32(data + 12, 3); ST32(data + 16, 100); ST32(data + 20, 1); }
+        RET(32);
+        return;
+    }
+    if (!data) ST32(size_p, 0);
+    RET(0);
+}
+HLE(GetRawInputDeviceInfoA) { raw_devinfo(c, 0); }
+HLE(GetRawInputDeviceInfoW) { raw_devinfo(c, 1); }
 
 HLE(GetForegroundWindow) { RET(main_hwnd()); }
 HLE(GetActiveWindow) { RET(main_hwnd()); }
@@ -725,8 +816,8 @@ STUB(SetClipboardData, 0)
 STUB(IsClipboardFormatAvailable, 0)
 HLE(SetTimer) { RET(A2 ? A2 : 1); }
 STUB(KillTimer, 1)
-HLE(MessageBoxW) { char t[1024], m[2048]; wstr_to_utf8(A3, t, sizeof t); wstr_to_utf8(A2, m, sizeof m); host_log("[messagebox] %s: %s", t, m); RET(1); }
-HLE(MessageBoxA) { host_log("[messagebox] %s: %s", A3 ? GSTR(A3) : "", A2 ? GSTR(A2) : ""); RET(1); }
+HLE(MessageBoxW) { char t[1024], m[2048]; wstr_to_utf8(A3, t, sizeof t); wstr_to_utf8(A2, m, sizeof m); host_log("[messagebox] %s: %s", t, m); { void rt_ring_dump(void); rt_ring_dump(); } RET(1); }
+HLE(MessageBoxA) { host_log("[messagebox] %s: %s", A3 ? GSTR(A3) : "", A2 ? GSTR(A2) : ""); { void rt_ring_dump(void); rt_ring_dump(); } RET(1); }
 STUB(DialogBoxParamW, 1)
 STUB(EndDialog, 1)
 STUB(GetDlgItem, 0)

@@ -610,8 +610,12 @@ impl Program {
         let img = self.m.img;
         if let Some(b) = bound {
             for ins in insns.iter().rev() {
+                // a byte map into the table: addressed absolutely (32-bit) or off the image-base register the table
+                // load uses (64-bit); a byte read through any other pointer ([rbx+rdi+20h]) is the switch value itself
+                let same_base = ins.memory_base() == Register::None || load.map_or(false, |l| l.memory_base() == ins.memory_base())
+                    || std::env::var_os("UEW_LIFT2").is_none() || std::env::var_os("UEW_JT_ANYBASE").is_some();   // the new rule only with UEW_LIFT2=1
                 if mn(ins) == "MOVZX" && ins.op_kind(1) == OpKind::Memory && ins.memory_size().size() == 1
-                    && ins.memory_index() != Register::None && ins.memory_index_scale() == 1 {
+                    && ins.memory_index() != Register::None && ins.memory_index_scale() == 1 && same_base {
                     let bt = ((ins.memory_displacement64() & 0xFFFFFFFF) as i64) - if self.m.bits == 32 { self.m.base as i64 } else { 0 };
                     if 0 < bt && (bt as u64 + b) as usize <= img.len() {
                         let s = bt as usize;

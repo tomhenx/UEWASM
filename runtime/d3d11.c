@@ -871,7 +871,25 @@ static void sc_present(CPU* c)
     if (gpu->present) gpu->present(bb, bb ? bb->width : 0, bb ? bb->height : 0);
     reap();
     sched_frame_report();
+    /* latepace=1: a frame that missed the display's refresh does not wait for the next one as well. Without it a
+       frame of 17-33 ms waits for the refresh after next and a 60 Hz screen locks the game to 30 fps */
+    static int late_on = -1;
+    static uint32_t late_seq;
+    if (late_on < 0) late_on = host_query_flag("latepace");
+    if (late_on) {
+        uint32_t s = host_frame_seq();
+        if (s != late_seq) {
+            late_seq = s;
+            host_frame_request();   /* the next one, for the next present */
+            host_frame_done();
+            RET(0);
+            return;
+        }
+    }
     sched_wait_frame(c);
+    late_seq = host_frame_seq();
+    /* ask for the next browser frame now, so one that passes while this frame is made shows at the next present */
+    if (late_on) { host_frame_request(); host_frame_done(); }
     RET(0);
 }
 static void sc_get_buffer(CPU* c) { ST32(g_backbuffer + 8, LD32(g_backbuffer + 8) + 1); ST64(A4, g_backbuffer); RET(0); }

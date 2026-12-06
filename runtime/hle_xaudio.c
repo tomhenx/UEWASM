@@ -24,6 +24,7 @@ static const uint8_t IID_MMEnum[][16] = { I(0xa95664d2, 0x9614, 0x4f35, 0xa7, 0x
 static const uint8_t IID_MMDevice[][16] = { I(0xd666063f, 0x1587, 0x4e43, 0x81, 0xf1, 0xb9, 0x48, 0xe8, 0x07, 0x36, 0x3f) };
 static const uint8_t IID_MMCollection[][16] = { I(0x0bd7a1be, 0x7a1a, 0x44db, 0x83, 0x97, 0xcc, 0x53, 0x92, 0x38, 0x7b, 0x5e) };
 static const uint8_t IID_PropStore[][16] = { I(0x886d8eeb, 0x8cf2, 0x4446, 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99) };
+static const uint8_t IID_MMEndpoint[][16] = { I(0x1be09788, 0x6894, 0x4089, 0x85, 0x86, 0x9a, 0x2a, 0x6c, 0x26, 0x5a, 0xc5) };
 static const uint8_t PKEY_FriendlyName[16] = I(0xa45c254e, 0xdf1c, 0x4efd, 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0);
 static const uint8_t PKEY_DeviceFormat[16] = I(0xf19f064d, 0x082c, 0x4e27, 0xbc, 0x73, 0x68, 0x82, 0xa1, 0xbb, 0x8e, 0x4c);
 
@@ -808,6 +809,8 @@ static ComKind K_MMEnum = { "IMMDeviceEnumerator", 8, {0}, IID_MMEnum, 1 };
 static ComKind K_MMCollection = { "IMMDeviceCollection", 5, {0}, IID_MMCollection, 1 };
 static ComKind K_MMDevice = { "IMMDevice", 7, {0}, IID_MMDevice, 1 };
 static ComKind K_PropStore = { "IPropertyStore", 8, {0}, IID_PropStore, 1 };
+/* IMMEndpoint (Unity asks the device for it and calls GetDataFlow without checking the QueryInterface result) */
+static ComKind K_MMEndpoint = { "IMMEndpoint", 4, {0}, IID_MMEndpoint, 1 };
 static uint64_t mm_device;
 
 static uint64_t task_wstr(const char* s)
@@ -822,6 +825,19 @@ static void mm_default(CPU* c) { if (A4) STP(A4, device()); RET(0); }
 static void mm_get(CPU* c) { if (A3) STP(A3, device()); RET(0); }
 static void mm_count(CPU* c) { if (A2) ST32(A2, 1); RET(0); }
 static void mm_item(CPU* c) { if (A3) STP(A3, A2 == 0 ? device() : 0); RET(A2 == 0 ? 0 : 0x80070490); }
+static GuestFn mm_device_qi_base;
+static uint64_t mm_endpoint;
+static void mm_device_qi(CPU* c)
+{
+    if (iid_eq(A2, IID_MMEndpoint[0])) {
+        if (!mm_endpoint) mm_endpoint = com_new(&K_MMEndpoint, NULL, 0);
+        if (A3) STP(A3, mm_endpoint);
+        RET(0);
+        return;
+    }
+    mm_device_qi_base(c);
+}
+static void mm_dataflow(CPU* c) { if (A2) ST32(A2, 0); RET(0); }   /* eRender */
 /* ---- WASAPI shared mode (FMOD, Wwise and others): float stereo at RATE straight to the host output; the period
    event is signalled by a green thread every 10 ms ---- */
 static const uint8_t IID_AudioClient[][16] = { I(0x1CB9AD4C, 0xDBFA, 0x4c32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2),
@@ -987,12 +1003,15 @@ static void mm_setup(void)
     static int done;
     if (done) return;
     done = 1;
-    ComKind* ks[4] = { &K_MMEnum, &K_MMCollection, &K_MMDevice, &K_PropStore };
-    for (int i = 0; i < 4; i++) { com_iunknown(ks[i]); for (int s = 3; s < ks[i]->nslots; s++) ks[i]->slots[s] = x_ok; }
+    ComKind* ks[5] = { &K_MMEnum, &K_MMCollection, &K_MMDevice, &K_PropStore, &K_MMEndpoint };
+    for (int i = 0; i < 5; i++) { com_iunknown(ks[i]); for (int s = 3; s < ks[i]->nslots; s++) ks[i]->slots[s] = x_ok; }
     K_MMEnum.slots[3] = mm_enum; K_MMEnum.slots[4] = mm_default; K_MMEnum.slots[5] = mm_get;
     K_MMCollection.slots[3] = mm_count; K_MMCollection.slots[4] = mm_item;
     K_MMDevice.slots[3] = mm_activate; K_MMDevice.slots[4] = mm_props; K_MMDevice.slots[5] = mm_id; K_MMDevice.slots[6] = mm_state;
     K_PropStore.slots[3] = ps_count; K_PropStore.slots[5] = ps_value;
+    mm_device_qi_base = K_MMDevice.slots[0]; K_MMDevice.slots[0] = mm_device_qi;
+    K_MMEndpoint.slots[3] = mm_dataflow;
+    com_nargs(&K_MMEndpoint, "3112");
     com_nargs(&K_MMEnum, "31144322");
     com_nargs(&K_MMCollection, "31123");
     com_nargs(&K_MMDevice, "3115322");

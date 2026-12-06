@@ -575,7 +575,12 @@ static int pad_read(uint32_t i, uint64_t out)
     static uint8_t last[4][12];
     static uint32_t packet[4];
     uint8_t g[12];
-    if (i >= 4 || !host_gamepad((int)i, (uint16_t*)g, g + 2, (int16_t*)(g + 4))) return 0;
+    /* pads4=1: all four slots read as connected (an empty one is an idle pad). Unity looks for XInput pads only at
+       start-up and on device-change messages, while phones and pads join the page later. */
+    static int all4 = -1;
+    if (all4 < 0) all4 = host_query_flag("pads4");
+    if (i >= 4) return 0;
+    if (!host_gamepad((int)i, (uint16_t*)g, g + 2, (int16_t*)(g + 4))) { if (!all4) return 0; memset(g, 0, 12); }
     if (memcmp(last[i], g, 12)) { memcpy(last[i], g, 12); packet[i]++; }
     ST32(out, packet[i]);
     memcpy(G2H(out + 4), g, 12);

@@ -46,9 +46,25 @@ HLE(GetSystemTimePreciseAsFileTime) { ST64(A1, host_time_100ns()); RET(0); }
 HLE(GetTickCount) { RET((uint32_t)(host_ticks_ns() / 1000000)); }
 HLE(GetTickCount64) { RET(host_ticks_ns() / 1000000); }
 HLE(InitializeSListHead) { memset(G2H(A1), 0, 2 * GP); RET(0); }
-HLE(RtlCaptureContext) { RET(0); }
-HLE(RtlLookupFunctionEntry) { RET(0); }
-HLE(RtlVirtualUnwind) { RET(0); }
+/* x64 frame walking from .pdata (rt.c): the CRT's exception code and stack walkers use these */
+void rt_cx_capture(CPU* c, uint64_t ctx, uint64_t rip, uint64_t rsp);
+uint64_t rt_uw_lookup(uint64_t pc, uint64_t* ib);
+uint64_t rt_uw_virtual(uint64_t ib, uint64_t pc, uint64_t fe, uint64_t ctx, uint64_t* hd, uint64_t* est, uint32_t want);
+HLE(RtlCaptureContext) { if (!RT_G32 && A1) rt_cx_capture(c, A1, LD64(R(4)), R(4) + 8); RET(0); }
+HLE(RtlLookupFunctionEntry)
+{
+    uint64_t ib = 0, fe = RT_G32 ? 0 : rt_uw_lookup(A1, &ib);
+    if (A2) ST64(A2, ib);
+    RET(fe);
+}
+HLE(RtlVirtualUnwind)
+{
+    /* (handler type, image base, pc, function entry, context, &handler data, &establisher frame, pointers) */
+    uint64_t hd = 0, est = 0, h = rt_uw_virtual(A2, A3, A4, ARG(5), &hd, &est, (uint32_t)A1);
+    if (ARG(6)) ST64(ARG(6), hd);
+    if (ARG(7)) ST64(ARG(7), est);
+    RET(A1 ? h : 0);
+}
 HLE(UnhandledExceptionFilter) { RET(0); }
 HLE(SetUnhandledExceptionFilter) { RET(0); }
 HLE(TerminateProcess) { host_log("[exit] TerminateProcess(%d) from %llx", (int)A2, (unsigned long long)LD64(R(4))); rt_exit((int)A2); }
@@ -209,8 +225,17 @@ HLE(TryAcquireSRWLockShared) { RET(srw_try(A1, 1)); }
 
 HLE(VirtualAlloc)
 {
-    uint64_t addr = A1, size = A2, r;
-    if (!addr) r = g_pages(size);
+    uint64_t addr = A1, size = A2, r = 0;
+    /* Unity's baselib wants N bytes aligned to N and reserves 2N - 4 KB to find them; on Windows the rest is free
+       address space, here it is real memory (16 such blocks of 512 MB ran a 10 GB guest out). Hand back an aligned
+       block of just N: baselib's aligned start is then the block itself and it never touches the rest */
+    uint64_t half = (size + 0x1000) / 2;
+    if (!addr && (A3 & 0x3000) == 0x2000 && size >= (64u << 20) && !((size + 0x1000) & size) && !RT_G32) {
+        extern uint64_t MEM_SIZE;
+        for (uint64_t a = (MEM_SIZE - half) & ~(half - 1); a >= half && !r; a -= half) r = g_pages_at(a, half);
+    }
+    if (r) {}
+    else if (!addr) r = g_pages(size);
     else if (g_pages_query(addr, NULL)) r = addr & ~0xFFFull;
     else r = g_pages_at(addr & ~0xFFFFull, size + (addr & 0xFFFF));
     /* ?memdebug=1: big reservations and failures */
@@ -406,6 +431,8 @@ HLE(GetProcAddress)
         uint64_t t = rt_thunk_by_name(name);
         uint64_t eos_proc(const char* name);
         if (!t && !strncmp(name, "EOS_", 4)) t = eos_proc(name);
+        uint64_t steam_flat_proc(const char* name);
+        if (!t && !strncmp(name, "SteamAPI_", 9)) t = steam_flat_proc(name);
         static int said;
         if (!t && said++ < 40) host_log("[load] GetProcAddress(%s, %s) not implemented", (h - HLE_MOD_BASE) / 0x10000 >= 1 ? hle_modules[(h - HLE_MOD_BASE) / 0x10000 - 1] : "system", name);
         RET(t);

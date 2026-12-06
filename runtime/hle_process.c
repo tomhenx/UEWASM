@@ -381,6 +381,8 @@ static void cxx_describe(uint64_t args, uint32_t n)
     else snprintf(msg, sizeof msg, "%s", GSTR(w));
     if ((unsigned char)msg[0] >= 0x20) host_log("[seh]   %s: %s", wide || narrow ? "message" : "what()", msg);
 }
+int rt_seh_raise64(CPU* c, uint32_t code, uint32_t flags, uint32_t n, uint64_t args);
+void rt_seh_unwind64(CPU* c, uint64_t target, uint64_t tip, uint64_t rec, uint64_t retval);
 HLE(RaiseException)
 {
     if ((uint32_t)A1 == 0x406D1388) {
@@ -397,10 +399,18 @@ HLE(RaiseException)
         /* the game's own handlers first: a C++ catch takes it from here and never returns */
         static int quiet = -1;
         if (quiet < 0) quiet = !host_query_flag("sehdebug");
-        if (!quiet) { host_log("[seh] RaiseException code=%08x from %llx", (unsigned)A1, (unsigned long long)LD64(R(4))); if ((uint32_t)A1 == 0xE06D7363u) cxx_describe(A4, (uint32_t)A3); }
+        if (!quiet) { host_log("[seh] RaiseException code=%08x from %llx thread %d rsp %llx", (unsigned)A1, (unsigned long long)LD64(R(4)), c->tid, (unsigned long long)R(4)); if ((uint32_t)A1 == 0xE06D7363u) cxx_describe(A4, (uint32_t)A3); }
         uint32_t esp = (uint32_t)LD32(R(4) + 8 * 21);   /* the guest esp at the call (rt_hle32 keeps it above the arguments) */
         uint64_t a1 = A1, a2 = A2, a3 = A3, a4 = A4;   /* the handlers' calls reuse the argument registers */
         if (rt_seh_raise32(c, (uint32_t)a1, (uint32_t)a2, (uint32_t)a3, a4, (uint32_t)LD64(R(4)), esp)) { RET(0); return; }
+        host_log("[seh] unhandled exception");
+        A1 = a1; A2 = a2; A3 = a3; A4 = a4;
+    } else {
+        static int quiet = -1;
+        if (quiet < 0) quiet = !host_query_flag("sehdebug");
+        if (!quiet) { host_log("[seh] RaiseException code=%08x from %llx thread %d rsp %llx", (unsigned)A1, (unsigned long long)LD64(R(4)), c->tid, (unsigned long long)R(4)); if ((uint32_t)A1 == 0xE06D7363u) cxx_describe(A4, (uint32_t)A3); }
+        uint64_t a1 = A1, a2 = A2, a3 = A3, a4 = A4;
+        if (rt_seh_raise64(c, (uint32_t)a1, (uint32_t)a2, (uint32_t)a3, a4)) { RET(0); return; }
         host_log("[seh] unhandled exception");
         A1 = a1; A2 = a2; A3 = a3; A4 = a4;
     }
@@ -421,11 +431,13 @@ HLE(RtlUnwind)
     }
     /* the only unwind we see from CRT code is longjmp: STATUS_LONGJUMP with the jump buffer as the first parameter */
     if (A3 && (uint32_t)LD32(A3) == 0x80000026u) rt_sj_jump(c, LD64(A3 + 32), A4);
-    host_log("[seh] RtlUnwind(frame=%llx, target=%llx, code=%x)", (unsigned long long)A1, (unsigned long long)A2, A3 ? (unsigned)LD32(A3) : 0);
-    rt_backtrace(c, "unwind");
-    rt_exit(3);
+    rt_seh_unwind64(c, A1, A2, A3, A4);
 }
-HLE(RtlUnwindEx) { host_log("[seh] RtlUnwindEx"); rt_exit(3); }
+HLE(RtlUnwindEx)
+{
+    if (A3 && (uint32_t)LD32(A3) == 0x80000026u) rt_sj_jump(c, LD64(A3 + 32), A4);
+    rt_seh_unwind64(c, A1, A2, A3, A4);
+}
 
 /* ThreadBasicInformation (class 0) of the calling thread: its TEB and ids, laid out for the guest's bitness. Games
    fetch this through GetProcAddress and call it without checking, so it has to exist */

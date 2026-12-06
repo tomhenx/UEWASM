@@ -341,8 +341,16 @@ static uint64_t ww_iface(const char* version)
     char fam[96];
     const SteamIfaceTable* t = table_for(version, fam);
     if (!t) {
-        host_log("[steam] no layout for interface %s", version);
-        return 0;
+        /* an interface the SDK headers here lack: an object whose every method returns 0. Steamworks.NET's init
+           (CSteamAPIContext.Init) fails as a whole when any interface it asks for is null */
+        static struct { char v[96]; uint64_t obj; } unk[16];
+        static int nunk;
+        for (int i = 0; i < nunk; i++) if (!strcmp(unk[i].v, version)) return unk[i].obj;
+        host_log("[steam] no layout for interface %s: methods return 0", version);
+        if (nunk == 16) return 0;
+        snprintf(unk[nunk].v, sizeof unk[nunk].v, "%s", version);
+        unk[nunk].obj = new_object(fam, NULL, 0);
+        return unk[nunk++].obj;
     }
     for (int i = 0; i < nwif; i++) if (wif[i].t == t) return wif[i].obj;
     if (nwif == (int)(sizeof wif / sizeof *wif)) return 0;
@@ -1206,4 +1214,59 @@ log:
         for (int i = 0; i < nwif; i++) if (wif[i].obj == self) k = i;
         if (n < 128 && !seen[k][n]++) host_log("[steam] %s %d: %s", fam, t ? t->version : 0, m);
     }
+}
+
+/* ---- the flat C API (steam_api_flat.h): SteamAPI_ISteam<Family>_<Method>(self, args...) ----
+   Steamworks.NET (Unity games) calls these instead of the vtables. On x64 the arguments are the method's own after
+   `this`, so each goes to the interface's slot of that name; methods that return a CSteamID return it by value here
+   (the vtable form fills a hidden pointer). Manual callback dispatch (SteamAPI_ManualDispatch_*) has nothing queued. */
+#define NFLAT 96
+static const char* flat_names[NFLAT];
+static int nflat;
+static void flat_call(CPU* c, int i)
+{
+    const char* name = flat_names[i];
+    if (!strncmp(name, "SteamAPI_ManualDispatch_", 24)) { RET(0); return; }
+    char fam[64] = "steam";
+    const char* p = name + 15, * u = strchr(p, '_');   /* after "SteamAPI_ISteam" */
+    if (!u) { RET(0); return; }
+    size_t n = (size_t)(u - p);
+    if (n > sizeof fam - 6) n = sizeof fam - 6;
+    for (size_t k = 0; k < n; k++) fam[5 + k] = (char)(p[k] >= 'A' && p[k] <= 'Z' ? p[k] + 32 : p[k]);
+    fam[5 + n] = 0;
+    const char* m = u + 1;
+    uint64_t self = A1;
+    const SteamIfaceTable* t = NULL;
+    for (int k = 0; k < nwif; k++) if (wif[k].obj == self) { t = wif[k].t; break; }
+    if (!t || ww_on != 1) { if (dbg_steam()) host_log("[steam] flat %s: no interface %llx", name, (unsigned long long)self); RET(0); return; }
+    if (returns_id(t->family, m)) {
+        uint64_t id = is(m, "GetSteamID") || is(m, "GetAppOwner") ? my_id() : 0;
+        if (!id) host_log("[steam] flat %s returns no id", name);
+        RET(id);
+        return;
+    }
+    for (int s = 0; s < t->count; s++)
+        if (is(t->slots[s], m)) { ww_method(c, -1, s); return; }
+    host_log("[steam] flat %s: no method in %s %d", name, t->family, t->version);
+    RET(0);
+}
+#define FL4(b) static void f##b##0(CPU* c) { flat_call(c, b*4); } static void f##b##1(CPU* c) { flat_call(c, b*4+1); } \
+    static void f##b##2(CPU* c) { flat_call(c, b*4+2); } static void f##b##3(CPU* c) { flat_call(c, b*4+3); }
+FL4(0) FL4(1) FL4(2) FL4(3) FL4(4) FL4(5) FL4(6) FL4(7) FL4(8) FL4(9) FL4(10) FL4(11) FL4(12) FL4(13) FL4(14) FL4(15)
+FL4(16) FL4(17) FL4(18) FL4(19) FL4(20) FL4(21) FL4(22) FL4(23)
+#define FR4(b) f##b##0, f##b##1, f##b##2, f##b##3
+static const GuestFn flat_fns[NFLAT] = { FR4(0), FR4(1), FR4(2), FR4(3), FR4(4), FR4(5), FR4(6), FR4(7), FR4(8), FR4(9), FR4(10),
+    FR4(11), FR4(12), FR4(13), FR4(14), FR4(15), FR4(16), FR4(17), FR4(18), FR4(19), FR4(20), FR4(21), FR4(22), FR4(23) };
+
+uint64_t steam_flat_proc(const char* name)
+{
+    if (RT_G32 || (strncmp(name, "SteamAPI_ISteam", 15) && strncmp(name, "SteamAPI_ManualDispatch_", 24))) return 0;
+    static uint64_t thunk[NFLAT];
+    for (int i = 0; i < nflat; i++) if (!strcmp(flat_names[i], name)) return thunk[i];
+    if (nflat == NFLAT) { host_log("[steam] flat API: too many functions (%s)", name); return 0; }
+    char* s = malloc(strlen(name) + 1);
+    strcpy(s, name);
+    flat_names[nflat] = s;
+    thunk[nflat] = rt_dyn_thunk_n(flat_fns[nflat], s, 0);
+    return thunk[nflat++];
 }

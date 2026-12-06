@@ -6,6 +6,7 @@
 //! A job with "real_eos": true links the game's own EOS SDK instead of leaving it to the runtime's stand-in.
 //! Progress goes to stdout as "@@progress <stage> <done> <total>", the report as "@@result <json>"; the rest is log.
 mod eh32;
+mod eh64;
 mod link;
 mod pe;
 mod stdcall;
@@ -198,10 +199,15 @@ fn recompile(job: &Value) {
         let sj: Vec<u64> = if p.bits == 64 { p.imports.iter().filter(|i| SETJMP.contains(&i.name.as_str())).map(|i| m.base + i.iat_rva as u64).collect() } else { vec![] };
         let (eh_starts, eh_conts) = if p.bits == 32 {
             let secs: Vec<(u32, u32, bool)> = p.sections.iter().map(|s| (s.rva, s.vsize, s.executable())).collect();
-            eh32::analyze(&p.image(m.base), m.base, &secs)
+            let (st, ct) = eh32::analyze(&p.image(m.base), m.base, &secs);
+            (st.into_iter().map(|(a, o)| (a, o as u64)).collect::<BTreeMap<u64, u64>>(), ct)
         } else {
-            Default::default()
+            if std::env::var_os("UEW_LIFT2").is_none() || std::env::var_os("UEW_NO_EH64").is_some() { Default::default() }   // x64 catch resume only with UEW_LIFT2=1 (Gang Beasts); UEW_NO_EH64=1 turns it off again
+            else { eh64::analyze(&p.image(m.base), m.base, &p.functions, &p.unwind) }
         };
+        if p.bits == 64 && !eh_conts.is_empty() {
+            eprintln!("  {}: {} catch continuations in {} functions", m.name, eh_conts.len(), eh_starts.len());
+        }
         mods.push(json!({
             "eh_starts": eh_starts.iter().map(|(a, o)| json!([a, o])).collect::<Vec<_>>(), "eh_conts": eh_conts,
             "base": m.base, "bits": p.bits, "image_size": p.image_size, "entry_rva": p.entry_rva,

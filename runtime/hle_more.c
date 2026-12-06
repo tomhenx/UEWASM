@@ -540,7 +540,7 @@ HLE(IcmpSendEcho) { hle_set_error(11050); RET(0); }
 HLE(GetCurrentThreadCompartmentId) { RET(1); }
 HLE(SetCurrentThreadCompartmentId) { RET(0); }
 HLE(if_nametoindex) { RET(0); }
-HLE(WSAIoctl) { hle_set_error(10045); RET((uint64_t)-1); }
+/* WSAIoctl: hle_net.c */
 HLE(WSARecv) { hle_set_error(10045); RET((uint64_t)-1); }
 HLE(WSASend) { hle_set_error(10045); RET((uint64_t)-1); }
 HLE(WSASendDisconnect) { hle_set_error(10045); RET((uint64_t)-1); }

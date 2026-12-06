@@ -611,13 +611,35 @@ void rt_lock_report(void)
 #else
 #define THUNK_LOCKS(k) 1
 #endif
+#ifdef UEW_THREADS
+static int not_suspended(GThread* t) { return !__atomic_load_n(&t->suspended, __ATOMIC_SEQ_CST); }
+void rt_guest_resume(CPU* c, GThread* me, int depth)
+{
+    if (depth > 0) { me->in_hle = depth; return; }
+    for (;;) {
+        __atomic_store_n(&me->in_hle, 0, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&me->suspended, __ATOMIC_SEQ_CST)) return;
+        __atomic_store_n(&me->in_hle, 1, __ATOMIC_SEQ_CST);
+        rt_lock();
+        while (!not_suspended(me)) sched_block(c, not_suspended, ~0ull);
+        rt_unlock();
+    }
+}
+#define HLE_ENTER GThread* me_ = sched_current(); int hd_ = me_ ? me_->in_hle : 0; if (me_) __atomic_store_n(&me_->in_hle, hd_ + 1, __ATOMIC_SEQ_CST)
+#define HLE_LEAVE if (me_) rt_guest_resume(c, me_, hd_)
+#else
+void rt_guest_resume(CPU* c, GThread* me, int depth) { (void)c; (void)me; (void)depth; }
+#define HLE_ENTER
+#define HLE_LEAVE
+#endif
 void rt_call(CPU* c, uint64_t t)
 {
     STACK_CHECK(c, t);
     if (t >= DYN_BASE && t < DYN_BASE + 8ull * ndyn) {
         size_t k = (t - DYN_BASE) / 8;
+        HLE_ENTER;
         rt_lock();
-        if (trace_on < 0) trace_on = getenv("UEW_TRACE") != NULL || host_query_flag("tracering");
+        if (trace_on < 0) trace_on = getenv("UEW_TRACE") != NULL || host_query_flag("tracering") || host_query_flag("trace");
         if (RT_G32 && trace_on) trace_call32(c, dyn[k].name);
         if (RT_G32) rt_hle32(c, &dyn[k], dyn_pops[k] == POPS_SITE ? site_pops((uint32_t)LD32(R(4))) : dyn_pops[k]);
         else {
@@ -626,6 +648,7 @@ void rt_call(CPU* c, uint64_t t)
         }
         if (--rt_hle_budget < 0) rt_hle_tick(c);
         rt_unlock();
+        HLE_LEAVE;
         return;
     }
     if (t >= THUNK_BASE && t < THUNK_BASE + 8ull * rt_thunk_count) {
@@ -635,6 +658,7 @@ void rt_call(CPU* c, uint64_t t)
         if (!nolock) nolock_init();
 #endif
         int locks = THUNK_LOCKS(k);
+        HLE_ENTER;
         if (locks) {
             rt_lock();
 #ifdef UEW_THREADS
@@ -642,7 +666,7 @@ void rt_call(CPU* c, uint64_t t)
             if (lock_stats) lock_calls[k]++;
 #endif
         }
-        if (trace_on < 0) trace_on = getenv("UEW_TRACE") != NULL || host_query_flag("tracering");
+        if (trace_on < 0) trace_on = getenv("UEW_TRACE") != NULL || host_query_flag("tracering") || host_query_flag("trace");
         if (RT_G32) {
             if (trace_on) trace_call32(c, e->name);
             rt_hle32(c, e, rt_thunk_pops[k]);
@@ -656,6 +680,7 @@ void rt_call(CPU* c, uint64_t t)
             if (--rt_hle_budget < 0) rt_hle_tick(c);
             rt_unlock();
         } else if (--rt_hle_budget < 0) { rt_lock(); rt_hle_tick(c); rt_unlock(); }
+        HLE_LEAVE;
         return;
     }
     const FnEntry* f = find_fn(t);
@@ -791,8 +816,19 @@ uint64_t rt_invoke(CPU* c, uint64_t fn, int n, const uint64_t* a)
     sp -= 8;
     ST64(sp, RET_SENTINEL);
     R(4) = sp;
+#ifdef UEW_THREADS
+    /* guest code runs from here (a thread's start, or a callback from a system call) */
+    GThread* me_ = sched_current();
+    int hd_ = me_ ? me_->in_hle : 0;
+#endif
     int lockd = rt_unlock_all();
+#ifdef UEW_THREADS
+    if (me_) rt_guest_resume(c, me_, 0);
+#endif
     rt_call(c, fn);
+#ifdef UEW_THREADS
+    if (me_) __atomic_store_n(&me_->in_hle, hd_, __ATOMIC_SEQ_CST);
+#endif
     rt_relock(lockd);
     uint64_t ret = R(0);
     static const int keep[] = { 3, 5, 6, 7, 12, 13, 14, 15 };
@@ -1073,7 +1109,7 @@ void rt_cmpxchg16b(CPU* c, Flags* f, uint64_t a)
     /* other cores update either half with 8-byte locked instructions, which use the hardware's atomics and not the
        stripe lock this one holds: the low half changes only by a real compare-exchange, so their updates aren't lost */
     if (!((uint32_t)a & 7)) {
-        uint64_t* p = (uint64_t*)(MEMB + (uint32_t)a);
+        uint64_t* p = (uint64_t*)(MEMB + GA(a));
         uint64_t hi = __atomic_load_n(p + 1, __ATOMIC_SEQ_CST), lo = R(0);
         if (hi == R(2) && __atomic_compare_exchange_n(p, &lo, R(3), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
             __atomic_store_n(p + 1, R(1), __ATOMIC_SEQ_CST);
@@ -1508,10 +1544,13 @@ static void eh_check(CPU* c, uint64_t target)
 }
 
 /* in the catching function's host frame, after the longjmp: run the continuation; the caller returns next */
+typedef struct EhThread64 EhThread64;
+static EhThread64* eh64_me(void);
 void rt_eh_land(CPU* c)
 {
-    EhThread* t = eh_me();
-    uint32_t target = t ? t->target : 0;
+    uint64_t target;
+    if (RT_G32) { EhThread* t = eh_me(); target = t ? t->target : 0; }
+    else { EhThread64* t = eh64_me(); target = t ? *(uint64_t*)((char*)t + 8) : 0; }
     GuestFn f = target ? lookup_fn(target) : NULL;
     if (!f) rt_trap(c, target, "catch continuation is not a lifted entry point");
     f(c);
@@ -1630,6 +1669,328 @@ void rt_sj_jump(CPU* c, uint64_t jb, uint64_t val)
     }
     rt_trap(c, LD64(jb + 80), "longjmp to an unknown setjmp buffer");
 }
+
+/* ---- 64-bit SEH and C++ exceptions ----
+   Windows unwinds x64 frames from each module's .pdata. RaiseException walks the frames the same way and calls each
+   frame's language handler: the CRT's own __CxxFrameHandler3/4, __C_specific_handler and the GS variants, all lifted.
+   A handler that takes the exception calls RtlUnwindEx, which runs the handlers of the frames in between (destructors)
+   and restores the target frame's registers at a continuation (for a C++ catch the continuation comes from the
+   STATUS_UNWIND_CONSOLIDATE callback, which runs the catch funclet). The lifter gives every function holding a
+   continuation a host setjmp on entry (rt_eh_slot64, keyed by rsp at entry, with the function's range) and lifts each
+   continuation as an entry point, so the restore longjmps back to that function's host frame and runs the continuation
+   from there (rt_eh_land), as the 32-bit path does. */
+enum { EH64_SLOTS = 512 };
+typedef struct { uint64_t sp, lo, hi; jmp_buf host; } EhSlot64;
+/* raise: the contexts of the RaiseException calls being dispatched. The handlers run on a scratch area below the
+   thrower; an unwind that a handler starts walks its own frames up to that area, then on from the thrower's context
+   (as Windows walks through its dispatcher frames) */
+struct EhThread64 { int n; uint64_t target; EhSlot64 s[EH64_SLOTS]; int nr; uint64_t raise[16]; };
+
+static EhThread64* eh64_me(void)
+{
+    GThread* t = sched_current();
+    if (!t) return NULL;
+    if (!t->eh) t->eh = calloc(1, sizeof(EhThread64));
+    return (EhThread64*)t->eh;
+}
+
+jmp_buf* rt_eh_slot64(CPU* c, uint64_t sp, uint64_t lo, uint64_t hi)
+{
+    static jmp_buf spare;
+    (void)c;
+    EhThread64* t = eh64_me();
+    if (!t) return &spare;
+    /* frames entered at or below this rsp have returned (the stack grows down) */
+    while (t->n && t->s[t->n - 1].sp <= sp) t->n--;
+    if (t->n == EH64_SLOTS) {
+        memmove(t->s, t->s + 1, sizeof t->s[0] * (EH64_SLOTS - 1));
+        t->n--;
+    }
+    EhSlot64* e = &t->s[t->n++];
+    e->sp = sp;
+    e->lo = lo;
+    e->hi = hi;
+    return &e->host;
+}
+
+/* CONTEXT (x64): integer registers from 0x78 in encoding order, Rip at 0xF8, Xmm0 at 0x1A0 */
+#define CX_R(ctx, n) ((ctx) + 0x78 + 8ull * (n))
+#define CX_RIP(ctx) ((ctx) + 0xF8)
+#define CX_X(ctx, n) ((ctx) + 0x1A0 + 16ull * (n))
+enum { CX_SIZE = 0x4D0 };
+
+static void cx_capture(CPU* c, uint64_t ctx, uint64_t rip, uint64_t rsp)
+{
+    memset(G2H(ctx), 0, CX_SIZE);
+    ST32(ctx + 0x30, 0x10001F);                    /* CONTEXT_AMD64 | control, integer, segments, floating point */
+    ST32(ctx + 0x34, c->mxcsr);
+    ST16(ctx + 0x38, 0x33);                        /* cs */
+    ST32(ctx + 0x44, 0x202);
+    for (int i = 0; i < 16; i++) ST64(CX_R(ctx, i), c->r[i]);
+    ST64(CX_R(ctx, 4), rsp);
+    ST64(CX_RIP(ctx), rip);
+    ST16(ctx + 0x100, 0x27F);
+    ST32(ctx + 0x100 + 0x18, c->mxcsr);
+    for (int i = 0; i < 16; i++) memcpy(G2H(CX_X(ctx, i)), &c->x[i], 16);
+}
+
+/* the RUNTIME_FUNCTION holding pc, from its module's exception directory */
+static uint64_t uw_lookup(uint64_t pc, uint64_t* ib)
+{
+    const ModuleInfo* m = rt_module_at(pc);
+    if (!m) return 0;
+    uint64_t b = m->base;
+    uint32_t pe = (uint32_t)LD32(b + 0x3C);
+    if ((uint32_t)LD32(b + pe) != 0x4550 || LD16(b + pe + 0x18) != 0x20B) return 0;
+    uint64_t dd = b + pe + 0x18 + 0x70 + 3 * 8;
+    uint32_t rva = (uint32_t)LD32(dd), n = (uint32_t)LD32(dd + 4) / 12;
+    uint32_t r = (uint32_t)(pc - b), lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        uint64_t e = b + rva + 12ull * mid;
+        if (r < (uint32_t)LD32(e)) hi = mid;
+        else if (r >= (uint32_t)LD32(e + 4)) lo = mid + 1;
+        else {
+            if (ib) *ib = b;
+            return e;
+        }
+    }
+    return 0;
+}
+
+/* RtlVirtualUnwind: ctx (guest CONTEXT) becomes the caller's; returns the frame's handler if it has one of the kinds
+   in want (1 exception, 2 termination), with its data and the frame's establisher */
+static uint64_t uw_virtual(uint64_t ib, uint64_t pc, uint64_t fe, uint64_t ctx, uint64_t* hdata, uint64_t* est, uint32_t want)
+{
+    uint64_t handler = 0;
+    if (hdata) *hdata = 0;
+    uint32_t off = (uint32_t)(pc - ib - (uint32_t)LD32(fe));
+    int primary = 1, mach = 0;
+    *est = LD64(CX_R(ctx, 4));
+    for (int chain = 0; chain < 32; chain++) {
+        uint32_t ur = (uint32_t)LD32(fe + 8);
+        if (ur & 1) { fe = ib + (ur & ~1u); continue; }   /* an alias of another function's entry */
+        uint64_t ui = ib + ur;
+        uint8_t flags = LD8(ui) >> 3, prolog = LD8(ui + 1), cnt = LD8(ui + 2), fr = LD8(ui + 3);
+        int freg = fr & 15;
+        uint64_t foff = 16ull * (fr >> 4);
+        int in_prolog = primary && off < prolog;
+        /* the frame base: rsp, or the frame register once the prolog has set it */
+        uint64_t frame = LD64(CX_R(ctx, 4));
+        if (freg) {
+            int set = !in_prolog;
+            for (int i = 0; i < cnt && !set; i++)
+                if ((LD8(ui + 5 + 2ull * i) & 15) == 3 && LD8(ui + 4 + 2ull * i) <= off) set = 1;
+            if (set) frame = LD64(CX_R(ctx, freg)) - foff;
+        }
+        if (primary) *est = frame;
+        for (int i = 0; i < cnt;) {
+            uint64_t op_a = ui + 4 + 2ull * i;
+            uint8_t co = LD8(op_a), b = LD8(op_a + 1), op = b & 15, info = b >> 4;
+            int slots = op == 1 ? (info ? 3 : 2) : (op == 4 || op == 8 || op == 6) ? 2 : (op == 5 || op == 9) ? 3 : 1;
+            if (in_prolog && co > off) { i += slots; continue; }
+            uint64_t rsp = LD64(CX_R(ctx, 4));
+            switch (op) {
+            case 0: ST64(CX_R(ctx, info), LD64(rsp)); ST64(CX_R(ctx, 4), rsp + 8); break;
+            case 1: ST64(CX_R(ctx, 4), rsp + (info ? (uint32_t)LD32(op_a + 2) : 8ull * LD16(op_a + 2))); break;
+            case 2: ST64(CX_R(ctx, 4), rsp + 8ull * info + 8); break;
+            case 3: ST64(CX_R(ctx, 4), LD64(CX_R(ctx, freg)) - foff); break;
+            case 4: ST64(CX_R(ctx, info), LD64(frame + 8ull * LD16(op_a + 2))); break;
+            case 5: ST64(CX_R(ctx, info), LD64(frame + (uint32_t)LD32(op_a + 2))); break;
+            case 8: memcpy(G2H(CX_X(ctx, info)), G2H(frame + 16ull * LD16(op_a + 2)), 16); break;
+            case 9: memcpy(G2H(CX_X(ctx, info)), G2H(frame + (uint32_t)LD32(op_a + 2)), 16); break;
+            case 10:
+                if (info) rsp += 8;
+                ST64(CX_RIP(ctx), LD64(rsp));
+                ST64(CX_R(ctx, 4), LD64(rsp + 24));
+                mach = 1;
+                break;
+            default: break;   /* 6: version-2 epilog descriptors */
+            }
+            i += slots;
+        }
+        uint64_t tail = ui + 4 + 2ull * ((cnt + 1u) & ~1u);
+        if (primary && !(flags & 4) && (flags & want)) {
+            handler = ib + (uint32_t)LD32(tail);
+            if (hdata) *hdata = tail + 4;
+        }
+        if (!(flags & 4)) break;
+        fe = tail;   /* chained: the parent RUNTIME_FUNCTION follows the codes */
+        primary = 0;
+    }
+    if (!mach) {
+        uint64_t rsp = LD64(CX_R(ctx, 4));
+        ST64(CX_RIP(ctx), LD64(rsp));
+        ST64(CX_R(ctx, 4), rsp + 8);
+    }
+    return handler;
+}
+
+/* one frame up: by its unwind data, or a leaf (just the return address). 0 at the end of the guest stack */
+static int uw_step(CPU* c, uint64_t ctx, uint64_t* pc_out, uint64_t* fe_out, uint64_t* ib_out, uint64_t* h, uint64_t* hd, uint64_t* est, uint32_t want)
+{
+    uint64_t pc = LD64(CX_RIP(ctx)), rsp = LD64(CX_R(ctx, 4)), top = LD64(c->gsbase + 8);
+    if (!pc || pc == RET_SENTINEL || !rt_module_at(pc) || (top && rsp >= top)) return 0;
+    uint64_t ib = 0, fe = uw_lookup(pc, &ib);
+    *pc_out = pc; *fe_out = fe; *ib_out = ib; *h = 0; *hd = 0;
+    if (!fe) {
+        *est = rsp;
+        ST64(CX_RIP(ctx), LD64(rsp));
+        ST64(CX_R(ctx, 4), rsp + 8);
+        return 1;
+    }
+    *h = uw_virtual(ib, pc, fe, ctx, hd, est, want);
+    return 1;
+}
+
+/* DISPATCHER_CONTEXT (x64) */
+static void uw_dc(uint64_t dc, uint64_t pc, uint64_t ib, uint64_t fe, uint64_t est, uint64_t tip, uint64_t ctx, uint64_t h, uint64_t hd)
+{
+    memset(G2H(dc), 0, 0x50);
+    ST64(dc, pc); ST64(dc + 8, ib); ST64(dc + 0x10, fe); ST64(dc + 0x18, est); ST64(dc + 0x20, tip);
+    ST64(dc + 0x28, ctx); ST64(dc + 0x30, h); ST64(dc + 0x38, hd);
+}
+
+static uint32_t uw_call(CPU* c, uint64_t area, uint64_t h, uint64_t rec, uint64_t est, uint64_t ctx, uint64_t dc)
+{
+    uint64_t a[4] = { rec, est, ctx, dc }, save = R(4);
+    R(4) = area;
+    uint32_t r = (uint32_t)rt_invoke(c, h, 4, a);
+    R(4) = save;
+    return r;
+}
+
+static int seh64_dbg(void)
+{
+    static int d = -1;
+    if (d < 0) d = host_query_flag("sehdebug");
+    return d;
+}
+
+/* RaiseException for 64-bit games: 1 if a handler said to continue execution, 0 if nothing took it (a catch never
+   comes back here) */
+int rt_seh_raise64(CPU* c, uint32_t code, uint32_t flags, uint32_t n, uint64_t args)
+{
+    uint64_t area = (R(4) - 0x1800) & ~63ull, rec = area + 0x100, ctx = area + 0x200, cur = area + 0x700, dc = area + 0xC00;
+    memset(G2H(rec), 0, 0x98);
+    ST32(rec, code);
+    ST32(rec + 4, flags & 1);
+    ST64(rec + 0x10, LD64(R(4)));
+    if (n > 15) n = 15;
+    ST32(rec + 0x18, n);
+    for (uint32_t i = 0; i < n && args; i++) ST64(rec + 0x20 + 8ull * i, LD64(args + 8ull * i));
+    cx_capture(c, ctx, LD64(R(4)), R(4) + 8);
+    memcpy(G2H(cur), G2H(ctx), CX_SIZE);
+    EhThread64* t = eh64_me();
+    int lvl = t ? t->nr : 0;
+    if (t && t->nr < 16) t->raise[t->nr++] = ctx;
+    for (int depth = 0; depth < 4096; depth++) {
+        uint64_t pc, fe, ib, h, hd, est;
+        if (!uw_step(c, cur, &pc, &fe, &ib, &h, &hd, &est, 1)) break;
+        if (!h) continue;
+        uw_dc(dc, pc, ib, fe, est, 0, cur, h, hd);
+        uint32_t d = uw_call(c, area, h, rec, est, ctx, dc);
+        if (seh64_dbg()) host_log("[seh]   frame %llx (pc %llx) handler %llx -> %u", (unsigned long long)est, (unsigned long long)pc, (unsigned long long)h, d);
+        if (d == 0 && !(flags & 1)) { if (t) t->nr = lvl; return 1; }   /* ExceptionContinueExecution */
+    }
+    if (t) t->nr = lvl;
+    if (seh64_dbg()) host_log("[seh]   no handler took it (stack walk ended at %llx)", (unsigned long long)LD64(CX_RIP(cur)));
+    return 0;
+}
+
+/* back into the host frame of the function that resumes at rip, with ctx's registers */
+static void seh64_land(CPU* c, uint64_t ctx, uint64_t rip)
+{
+    EhThread64* t = eh64_me();
+    uint64_t sp = LD64(CX_R(ctx, 4));
+    int k = -1;
+    for (int i = t ? t->n : 0; i-- > 0;) {
+        EhSlot64* e = &t->s[i];
+        if (e->sp > sp && rip >= e->lo && rip < e->hi) { k = i; break; }
+    }
+    if (k < 0) rt_trap(c, rip, "no lifted frame to resume this catch in (rt_eh_slot64)");
+    for (int i = 0; i < 16; i++) c->r[i] = LD64(CX_R(ctx, i));
+    for (int i = 6; i < 16; i++) memcpy(&c->x[i], G2H(CX_X(ctx, i)), 16);
+    t->n = k + 1;
+    t->target = rip;
+    while (t->nr && LD64(CX_R(t->raise[t->nr - 1], 4)) < sp) t->nr--;   /* those dispatches are over */
+    if (seh64_dbg()) {
+        host_log("[seh]   resume at %llx, rsp %llx", (unsigned long long)rip, (unsigned long long)sp);
+        char b[600]; int n = 0;
+        for (int i = 0; i < 0x30 && n < (int)sizeof b - 24; i++) n += snprintf(b + n, sizeof b - n, " %llx", (unsigned long long)LD64(sp + 8 * (uint64_t)i));
+        host_log("[seh]   [rsp]:%s", b);
+    }
+#ifdef UEW_THREADS
+    GThread* me = sched_current();
+    if (me) __atomic_store_n(&me->in_hle, 0, __ATOMIC_SEQ_CST);
+#endif
+    rt_unlock_all();   /* guest code runs outside the runtime's lock */
+    longjmp(t->s[k].host, 1);
+}
+
+/* RtlUnwindEx(target frame, target ip, record, return value) for 64-bit games: the frames below the target run their
+   termination handlers, then the target frame carries on at target ip (or where the consolidate callback says) */
+void rt_seh_unwind64(CPU* c, uint64_t target, uint64_t tip, uint64_t rec, uint64_t retval)
+{
+    uint64_t area = (R(4) - 0x1800) & ~63ull, own = area + 0x100, cur = area + 0x200, prev = area + 0x700, dc = area + 0xC00;
+    if (!rec) {
+        rec = own;
+        memset(G2H(rec), 0, 0x98);
+        ST32(rec, 0xC0000027u);   /* STATUS_UNWIND */
+        ST64(rec + 0x10, LD64(R(4)));
+    }
+    uint32_t fl = (uint32_t)LD32(rec + 4) | 2 | (target ? 0 : 4);   /* EXCEPTION_UNWINDING, EXIT_UNWIND */
+    cx_capture(c, cur, LD64(R(4)), R(4) + 8);
+    int reached = 0;
+    EhThread64* t = eh64_me();
+    int lvl = t ? t->nr : 0;
+    for (int depth = 0; depth < 4096; depth++) {
+        uint64_t pc, fe, ib, h, hd, est;
+        memcpy(G2H(prev), G2H(cur), CX_SIZE);
+        if (!uw_step(c, cur, &pc, &fe, &ib, &h, &hd, &est, 2)) {
+            /* the top of a handler's stack: carry on from the frame that raised the exception */
+            if (LD64(CX_RIP(cur)) == RET_SENTINEL && lvl > 0) {
+                memcpy(G2H(cur), G2H(t->raise[--lvl]), CX_SIZE);
+                continue;
+            }
+            break;
+        }
+        if (target && est > target) rt_trap(c, pc, "RtlUnwindEx went past its target frame");
+        if (h) {
+            ST32(rec + 4, fl | (est == target ? 0x20 : 0));   /* EXCEPTION_TARGET_UNWIND */
+            uw_dc(dc, pc, ib, fe, est, tip, prev, h, hd);
+            uint32_t d = uw_call(c, area, h, rec, est, prev, dc);
+            if (seh64_dbg()) host_log("[seh]   unwind frame %llx handler %llx -> %u", (unsigned long long)est, (unsigned long long)h, d);
+        }
+        ST32(rec + 4, fl);
+        if (est == target) { reached = 1; break; }
+    }
+    if (!reached) {
+        host_log("[seh] RtlUnwindEx: target frame %llx not found", (unsigned long long)target);
+        rt_exit(3);
+    }
+    /* prev is the target frame as it stands at its call */
+    ST64(CX_R(prev, 0), retval);
+    uint64_t rip = tip;
+    if ((uint32_t)LD32(rec) == 0x80000029u && LD32(rec + 0x18) >= 1) {   /* STATUS_UNWIND_CONSOLIDATE: a C++ catch */
+        uint64_t a[1] = { rec }, save = R(4);
+        R(4) = area;
+        if (seh64_dbg()) host_log("[seh]   consolidate: n=%u p0..p5 %llx %llx %llx %llx %llx %llx, target frame %llx", LD32(rec + 0x18),
+                                  (unsigned long long)LD64(rec + 0x20), (unsigned long long)LD64(rec + 0x28), (unsigned long long)LD64(rec + 0x30),
+                                  (unsigned long long)LD64(rec + 0x38), (unsigned long long)LD64(rec + 0x40), (unsigned long long)LD64(rec + 0x48), (unsigned long long)target);
+        rip = rt_invoke(c, LD64(rec + 0x20), 1, a);
+        R(4) = save;
+    }
+    seh64_land(c, prev, rip);
+}
+
+/* RtlLookupFunctionEntry / RtlVirtualUnwind for the guest (the CRT walks frames itself too) */
+uint64_t rt_uw_lookup(uint64_t pc, uint64_t* ib) { return uw_lookup(pc, ib); }
+uint64_t rt_uw_virtual(uint64_t ib, uint64_t pc, uint64_t fe, uint64_t ctx, uint64_t* hd, uint64_t* est, uint32_t want)
+{
+    return uw_virtual(ib, pc, fe, ctx, hd, est, want);
+}
+void rt_cx_capture(CPU* c, uint64_t ctx, uint64_t rip, uint64_t rsp) { cx_capture(c, ctx, rip, rsp); }
 
 /* UEW_PTRCHECK builds: the first stores of pointer-shaped values with a stray bit 32, with the storing function and
    the guest call stack */

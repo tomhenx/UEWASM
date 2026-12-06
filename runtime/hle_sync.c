@@ -286,8 +286,51 @@ HLE(CreateThread)
              (void*)t->cpu, (void*)c);
     RET(h);
 }
-HLE(ResumeThread) { Obj* o = handle_obj(A1); if (o && o->thread) { o->thread->suspended = 0; sched_notify(); } RET(o ? 1 : 0xFFFFFFFF); }
-HLE(SuspendThread) { RET(0); }
+/* the thread behind a handle: the pseudo-handle GetCurrentThread returns, or a thread object */
+static GThread* thread_of(uint64_t h)
+{
+    if (h == (uint64_t)-2) return sched_current();
+    Obj* o = handle_obj(h);
+    return o && o->type == O_THREAD ? o->thread : NULL;
+}
+/* DuplicateHandle of a thread (Boehm GC keeps one for each thread it registers, from GetCurrentThread's pseudo-handle):
+   a handle of its own, so it names this thread wherever it is used and closing it leaves the others */
+uint64_t sync_dup_thread(uint64_t h)
+{
+    GThread* t = thread_of(h);
+    if (!t) return 0;
+    uint64_t n = new_obj(O_THREAD);
+    ((Obj*)handle_obj(n))->thread = t;
+    return n;
+}
+HLE(ResumeThread)
+{
+    GThread* t = thread_of(A1);
+    if (!t) { RET(0xFFFFFFFF); return; }
+    int prev = __atomic_load_n(&t->suspended, __ATOMIC_SEQ_CST);
+    if (prev > 0) __atomic_fetch_sub(&t->suspended, 1, __ATOMIC_SEQ_CST);
+    sched_notify();
+    RET((uint64_t)(uint32_t)prev);
+}
+#ifdef UEW_THREADS
+/* stopped: not running guest code (inside a system call, its registers saved in its CPU), not started, or done */
+static int thread_stopped(GThread* t) { return t->done || !t->started || __atomic_load_n(&t->in_hle, __ATOMIC_SEQ_CST) > 0; }
+static int target_stopped(GThread* me) { return thread_stopped((GThread*)me->block_a); }
+#endif
+/* a suspended thread stops at its next system call (green threads never run while suspended); with real threads the
+   caller waits until it has, so GetThreadContext then reads registers that hold still */
+HLE(SuspendThread)
+{
+    GThread* t = thread_of(A1);
+    if (!t) { RET(0xFFFFFFFF); return; }
+    int prev = __atomic_fetch_add(&t->suspended, 1, __ATOMIC_SEQ_CST);
+#ifdef UEW_THREADS
+    GThread* me = sched_current();
+    if (t != me)
+        while (!thread_stopped(t)) { me->block_a = (uint64_t)t; sched_block(c, target_stopped, host_ticks_ns() + 1000000ull); }
+#endif
+    RET((uint64_t)(uint32_t)prev);
+}
 HLE(ExitThread) { sched_exit_current(c, (uint32_t)A1); }
 HLE(FreeLibraryAndExitThread) { sched_exit_current(c, (uint32_t)A2); }
 HLE(TerminateThread) { Obj* o = handle_obj(A1); if (o && o->thread) o->thread->done = 1; RET(1); }
@@ -311,5 +354,15 @@ HLE(SetThreadDescription)
 HLE(GetThreadDescription) { RET(0x80004001); }
 HLE(SetThreadStackGuarantee) { RET(1); }
 HLE(QueueUserAPC) { RET(1); }
-HLE(GetThreadContext) { RET(0); }
+/* x64 CONTEXT: the integer registers (Rax..R15 at 0x78, in encoding order) and Rsp, which a conservative GC scans */
+HLE(GetThreadContext)
+{
+    GThread* t = thread_of(A1);
+    if (!t || !A2 || RT_G32) { RET(0); return; }
+    CPU* tc = t == sched_current() ? c : t->cpu;
+    for (int i = 0; i < 16; i++) ST64(A2 + 0x78 + 8ull * i, tc->r[i]);
+    ST64(A2 + 0xF8, 0);
+    ST32(A2 + 0x44, 0x202);
+    RET(1);
+}
 HLE(SetThreadGroupAffinity) { RET(1); }
